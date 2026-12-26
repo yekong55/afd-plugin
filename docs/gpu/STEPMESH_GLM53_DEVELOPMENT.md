@@ -1,6 +1,6 @@
 # DeepEP、StepMesh 与 GLM-5.3 开发记录
 
-GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 输出对照、协调停机和同端口重启。
+GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
 ## 第二阶段实测（2026-12-26）
 
@@ -60,6 +60,64 @@ scheduler 退出码均为 0，监听端口和测试显存全部释放。两次�
 
 容器 388 项单测通过，覆盖末批排空、本地取消、控制面异常断连。实机正常停机在请求完成后触发，
 尚未验证运行中强制断连、卡死的 RDMA 请求或带在途请求的停机。后续还需逐层对照、DBO2、XBO3/4 和 CUDA Graph 验证。
+
+### 第二阶段逐层对照（vLLM 0.34，Eager）
+
+验证工具仅在测试进程启用。它会将中间张量复制到 CPU，改变执行时序，不能用于性能测量。
+单独启动原生与 AFD 服务，每个服务只发一个指定请求，使用新的空目录，使用冷启动、无缓存命中的单请求和 Eager 模式。
+只给原生服务和 A 端配置采集器，F 端与 scheduler 沿用上文启动脚本。以下命令在仓库根目录执行。
+
+```bash
+umask 077
+TRACE_ROOT=$(mktemp -d)
+export TRACE_ROOT
+mkdir "$TRACE_ROOT/glm_trace-0.1.dist-info"
+printf 'Name: glm-trace\nVersion: 0.1\n' > "$TRACE_ROOT/glm_trace-0.1.dist-info/METADATA"
+printf '[vllm.general_plugins]\nglmtrace = tests.gpu.stepmesh_serve_trace:register\n' \
+  > "$TRACE_ROOT/glm_trace-0.1.dist-info/entry_points.txt"
+export PYTHONPATH="$TRACE_ROOT:$PWD:${PYTHONPATH:-}"
+export GLM_TRACE_PROMPT=3973,279,1156,71664,6203,6193,13
+export GLM_TRACE_STEPS=4
+# 两个服务在不同终端启动，沿用同一 TRACE_ROOT、PYTHONPATH 和输入配置。
+CUDA_VISIBLE_DEVICES="$BASE_GPU" GLM_TRACE_DIR="$TRACE_ROOT/native" VLLM_PLUGINS=glmtrace \
+  vllm serve "$MODEL_PATH" --served-model-name glm4l --host 127.0.0.1 --port 29400 \
+  --dtype bfloat16 --enforce-eager --max-model-len 256 --max-num-seqs 2 \
+  --max-num-batched-tokens 256 --no-enable-prefix-caching --kv-cache-memory-bytes 536870912
+GLM_TRACE_DIR="$TRACE_ROOT/afd" VLLM_PLUGINS=afd,glmtrace \
+  bash recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh attention
+
+for port in 29400 29401; do
+  curl -fsS "http://127.0.0.1:$port/v1/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"glm4l\",\"prompt\":[$GLM_TRACE_PROMPT],\"max_tokens\":4,\"temperature\":0,\"ignore_eos\":true,\"logprobs\":5,\"return_token_ids\":true}"
+done
+python3 -m tests.gpu.stepmesh_serve_compare "$TRACE_ROOT/native" "$TRACE_ROOT/afd" \
+  > "$TRACE_ROOT/report.json"
+```
+
+采集器与 vLLM 0.34 的 NVIDIA DSA 模型类和 MoERunner 私有接口绑定。每个请求捕获一次 prefill
+和三次 decode。每次对照 27 个节点，校验输入 ID 和位置，再按全局专家 ID 对齐 Top-8 权重。
+权重容差沿用单层回放标准，其他浮点张量沿用最大逐 token 相对 L2 ≤ 2% 作为本次筛查阈值。
+logits 覆盖每步用于采样的完整 154880 维向量，额外要求 argmax 相同。检查失败返回非零。
+
+实测基于 afd-plugin `8f39dea` 加测试脚本、StepMesh `ca9f005` 的多卡修复。
+在 211 的 `phase2-XoGiOZ` 目录中，n1/a1 为 P，n2/a2 为 P 拼接 4 次，
+结果为 `a1.report` 和 `a2.report`。两次均为冷启动。8 个前向步骤 × 27 个节点全部通过。
+总计 35 个 prefill 位置、6 个 decode 位置，328 条路由命中 84 个不同专家。
+按 F0–F3 的专家归属统计，分别有 82、58、102、86 条路由。
+
+| 观测节点 | 两轮最大逐 token 相对 L2 |
+| --- | ---: |
+| 0–2 层各采集点、3 层 Attention、MoE 输入、Gate、共享专家、残差 | 0 |
+| Top-8 权重（按专家 ID 对齐，ID 集合全部相同） | 0 |
+| 路由专家聚合结果 | 0.37607% |
+| 第 3 层 MoE 输出 | 0.34408% |
+| 最终归一化 | 0.18794% |
+| 完整 logits | 0.22455% |
+
+8 个生成 token 均与原生相同。首个可见差异在 MoERunner 返回的路由专家聚合张量。
+此处已包含 F 内核、回传、加权和 combine，尚不能据此判定由哪一步引入误差。
+本次没有逐个比对 F 端中间张量，也未覆盖所有专家、并发或微批。
+两轮停机所有角色均退出 0。Windows CPU 上 StepMesh 相关 90 项单测通过。
 
 ## 第一阶段：复用官方 GLM 与独立 FFN Service
 
