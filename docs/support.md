@@ -57,6 +57,16 @@ for exact stack pins):
 
 ## Validation limits
 
+- [StepMeshAFDConnector](gpu/STEPMESH_CONNECTOR_USER_GUIDE.md) is experimental.
+  A standalone six-H20 test covers DeepEP 1.2.1 dispatch and combine,
+  directed StepMesh transfers and synthetic SwiGLU experts in eager mode.
+  The 2A4F layout with 64 experts per F and Top-8 has CPU protocol coverage.
+  A standalone six-H20 eager replay passed with real GLM-5.3 layer 3 weights
+  and reference expert projections on 2026-12-25.
+  Native microbatch tests cover DBO and three- and four-stage XBO, shared
+  output isolation and single-stage fallback. Full ModelRunnerV2 serving
+  and CUDA Graph replay remain unverified.
+
 - GPU accuracy evidence covers selected first-300 GSM8K comparisons, not
   full-dataset accuracy, numerical equivalence, or performance improvement.
 - DeepSeek-V2-Lite TP2 Graph + DBO and DP2 eager DBO can require force

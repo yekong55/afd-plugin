@@ -1,0 +1,70 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='1520' height='958' viewBox='0 0 1520 958' font-family='Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif'><title>afd-plugin 的启动流程与逐层通信</title>
+<rect x='0' y='0' width='1520' height='958' fill='#FFFFFF'/>
+<text x='44' y='54' dy='.35em' fill='#11294A' font-size='37' font-weight='700'>afd-plugin  |  Attention 与 FFN 分离架构</text>
+<text x='1140' y='57' dy='.35em' fill='#465F76' font-size='22' font-weight='700'>vLLM 0.34.0   /   7825a29</text>
+<rect x='44' y='107' width='1432' height='116' fill='#11294A'/>
+<text x='67' y='142' dy='.35em' fill='#FFFFFF' font-size='25' font-weight='700'>01   插件注册</text>
+<text x='67' y='188' dy='.35em' fill='#D9E8FF' font-size='20' font-weight='400'>vllm.general_plugins → register_afd()</text>
+<path d='M466 165 H505' stroke='#A2BDD6' stroke-width='3' /><path d='M518 165 l-13 -8 v16 Z' fill='#A2BDD6'/>
+<text x='544' y='142' dy='.35em' fill='#FFFFFF' font-size='25' font-weight='700'>02   配置与校验</text>
+<text x='544' y='188' dy='.35em' fill='#D9E8FF' font-size='20' font-weight='400'>afd 配置  ·  角色、拓扑、路由策略</text>
+<path d='M966 165 H1005' stroke='#A2BDD6' stroke-width='3' /><path d='M1018 165 l-13 -8 v16 Z' fill='#A2BDD6'/>
+<text x='1046' y='142' dy='.35em' fill='#FFFFFF' font-size='25' font-weight='700'>03   按角色构建</text>
+<text x='1046' y='188' dy='.35em' fill='#D9E8FF' font-size='20' font-weight='400'>Worker  /  AFD 模型别名  /  Connector</text>
+<text x='44' y='268' dy='.35em' fill='#11294A' font-size='26' font-weight='700'>运行时    按远端层与 stage 交换数据</text>
+<path d='M1002 269 H1049' stroke='#465F76' stroke-width='3' stroke-dasharray='8 5'/><path d='M1062 269 l-13 -8 v16 Z' fill='#465F76'/>
+<text x='1075' y='268' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>同步控制消息</text>
+<path d='M1261 269 H1308' stroke='#115CA4' stroke-width='3' /><path d='M1321 269 l-13 -8 v16 Z' fill='#115CA4'/>
+<text x='1335' y='268' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>张量传输</text>
+<rect x='44' y='307' width='412' height='407' fill='#EDF5FF'/>
+<rect x='44' y='307' width='412' height='6' fill='#115CA4'/>
+<text x='64' y='353' dy='.35em' fill='#115CA4' font-size='27' font-weight='700'>A   Attention 端</text>
+<text x='64' y='394' dy='.35em' fill='#11294A' font-size='20' font-weight='400'>客户端请求 → 调度 → ModelRunnerV2</text>
+<rect x='64' y='423' width='372' height='1' fill='#C4D2DD'/>
+<text x='64' y='455' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>准备本次 forward</text>
+<text x='64' y='490' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>KV cache、批次与分段信息</text>
+<text x='64' y='550' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>执行 Attention 和模型本地分支</text>
+<text x='64' y='585' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>远端代理调用 send_attn_output</text>
+<text x='64' y='645' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>接收输出，继续执行模型</text>
+<text x='64' y='680' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>recv_ffn_output → 后续层 → 采样</text>
+<rect x='554' y='307' width='412' height='407' fill='#F6F1FA'/>
+<rect x='554' y='307' width='412' height='6' fill='#7A4597'/>
+<text x='574' y='353' dy='.35em' fill='#7A4597' font-size='27' font-weight='700'>Connector  通信层</text>
+<text x='574' y='394' dy='.35em' fill='#11294A' font-size='20' font-weight='400'>两端各自创建实例，按协议配对</text>
+<rect x='574' y='423' width='372' height='1' fill='#C4D2DD'/>
+<text x='574' y='455' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>控制面  ·  同步路径</text>
+<text x='574' y='490' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>DP token 数、预热、图捕获与回放</text>
+<text x='574' y='550' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>A → F   发送激活值</text>
+<text x='574' y='585' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>按协议附带 logits 或 top-k 路由信息</text>
+<text x='574' y='645' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>F → A   回传计算结果</text>
+<text x='574' y='680' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>按层、stage 和 token 布局匹配</text>
+<rect x='1064' y='307' width='412' height='407' fill='#EAF7F3'/>
+<rect x='1064' y='307' width='412' height='6' fill='#087360'/>
+<text x='1084' y='353' dy='.35em' fill='#087360' font-size='27' font-weight='700'>F   FFN 端</text>
+<text x='1084' y='394' dy='.35em' fill='#11294A' font-size='20' font-weight='400'>FFN Worker 或兼容的独立 FFN 服务</text>
+<rect x='1084' y='423' width='372' height='1' fill='#C4D2DD'/>
+<text x='1084' y='455' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>接收工作，驱动执行循环</text>
+<text x='1084' y='490' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>同步等待控制消息，异步由后端驱动</text>
+<text x='1084' y='550' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>recv_attn_output</text>
+<text x='1084' y='585' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>按协议运行完整 FFN 或本地专家</text>
+<text x='1084' y='645' dy='.35em' fill='#11294A' font-size='22' font-weight='700'>send_ffn_output</text>
+<text x='1084' y='680' dy='.35em' fill='#465F76' font-size='19' font-weight='400'>沿用接收时的 context，等待下一步</text>
+<path d='M466 465 H531' stroke='#465F76' stroke-width='3' stroke-dasharray='8 5'/><path d='M544 465 l-13 -8 v16 Z' fill='#465F76'/>
+<path d='M466 564 H531' stroke='#115CA4' stroke-width='3' /><path d='M544 564 l-13 -8 v16 Z' fill='#115CA4'/>
+<path d='M544 659 H479' stroke='#087360' stroke-width='3' /><path d='M466 659 l13 -8 v16 Z' fill='#087360'/>
+<path d='M976 465 H1041' stroke='#465F76' stroke-width='3' stroke-dasharray='8 5'/><path d='M1054 465 l-13 -8 v16 Z' fill='#465F76'/>
+<path d='M976 564 H1041' stroke='#115CA4' stroke-width='3' /><path d='M1054 564 l-13 -8 v16 Z' fill='#115CA4'/>
+<path d='M1054 659 H989' stroke='#087360' stroke-width='3' /><path d='M976 659 l13 -8 v16 Z' fill='#087360'/>
+<text x='44' y='765' dy='.35em' fill='#11294A' font-size='26' font-weight='700'>同一模型的两种切分方式</text>
+<text x='388' y='766' dy='.35em' fill='#465F76' font-size='21' font-weight='400'>以 CUDA 上的 Qwen3 MoE 为例</text>
+<rect x='44' y='803' width='1432' height='58' fill='#F2F5F9'/>
+<rect x='44' y='870' width='1432' height='58' fill='#F2F5F9'/>
+<text x='64' y='831' dy='.35em' fill='#115CA4' font-size='22' font-weight='700'>NCCL P2P</text>
+<text x='318' y='831' dy='.35em' fill='#11294A' font-size='22' font-weight='400'>A 发送隐藏状态</text>
+<path d='M704 833 H778' stroke='#115CA4' stroke-width='3' /><path d='M791 833 l-13 -8 v16 Z' fill='#115CA4'/>
+<text x='825' y='831' dy='.35em' fill='#11294A' font-size='22' font-weight='400'>F 计算 gate、top-k 和专家，返回完整 FFN 输出</text>
+<text x='64' y='898' dy='.35em' fill='#7A4597' font-size='22' font-weight='700'>DeepEP M2N</text>
+<text x='318' y='898' dy='.35em' fill='#11294A' font-size='22' font-weight='400'>A 计算 gate 和 top-k，分发给专家</text>
+<path d='M704 900 H778' stroke='#115CA4' stroke-width='3' /><path d='M791 900 l-13 -8 v16 Z' fill='#115CA4'/>
+<text x='825' y='898' dy='.35em' fill='#11294A' font-size='22' font-weight='400'>F 只计算本地专家，结果按原 token 顺序合并</text>
+</svg>

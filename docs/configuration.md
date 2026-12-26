@@ -30,7 +30,7 @@ ModelRunnerV2; FFN is connector-driven. Send requests only to the Attention API.
 | Field | Default | Meaning and constraint |
 | --- | --- | --- |
 | `role` | `attention` | `attention` or `ffn`. |
-| `connector` | `P2pNcclAFDConnector` | One of the five connectors linked below. |
+| `connector` | `P2pNcclAFDConnector` | One of the connectors linked below. |
 | `async_dp` | `false` | Must be `true` for CAM async and CAM async Mega, and `false` for synchronous connectors. |
 | `host` | `127.0.0.1` | Shared, reachable rendezvous host; placement depends on the connector. |
 | `port` | `1239` | Rendezvous port in `1..65535`, separate from the HTTP service ports. |
@@ -56,6 +56,11 @@ put connector-specific settings under `connector_extra_config`.
 
 Each guide owns its extra fields, topology rules and launch examples:
 
+- [StepMesh](gpu/STEPMESH_CONNECTOR_USER_GUIDE.md) uses synchronous eager BF16
+  execution, TP1 and `compute_gate_on_attention=true`. Its settings are
+  `capacity_tokens_per_rank`, `num_lanes` and `timeout_ms`. Omit `num_lanes`
+  to infer capacity from `--enable-dbo` (two stages) or `--ubatch-size N`
+  (XBO). Both roles must reserve the same number of lanes.
 - [NCCL P2P](gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;
   extra config must be empty.
 - [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#configuration): synchronous CUDA;

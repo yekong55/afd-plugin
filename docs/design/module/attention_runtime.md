@@ -308,7 +308,11 @@ Feature limits are recorded in the
 
 ## Ubatching and graph orchestration
 
-CUDA V2 accepts exactly two native microbatches with Attention DP1 or DP > 1.
+CUDA V2 normally accepts exactly two native microbatches. Eager
+[StepMesh](../../gpu/STEPMESH_CONNECTOR_USER_GUIDE.md#dbo-and-xbo-in-eager-mode)
+also supports more than two on its Attention-only EP group. Native
+microbatch threads yield after dispatch and resume at the matching
+combine. Shared experts retain a separate result per microbatch.
 The CUDA-only [V4 compatibility patch](../../../afd_plugin/compat/patches/gpu_deepseek_v4_dbo.py)
 owns aligned, persistent stage inputs, Indexer SM planning and pre-profile
 FlashMLA workspace reservation. The runner retains input buffers until native

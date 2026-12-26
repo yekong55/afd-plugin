@@ -3,6 +3,8 @@
 AFD connector implementations are grouped by backend:
 
 - `gpu/`: GPU-only connector implementations.
+    - [StepMeshAFDConnector](../../docs/gpu/STEPMESH_CONNECTOR_USER_GUIDE.md)
+      uses `gpu/stepmesh/` for Attention-only DeepEP and direct expert frames.
     - `P2pNcclAFDConnector` is implemented by `afd_plugin.connectors.gpu.p2p`.
     - `DeepEPM2NAFDConnector` is implemented by the
       `afd_plugin.connectors.gpu.deepep_m2n` package:

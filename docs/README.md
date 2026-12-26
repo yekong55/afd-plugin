@@ -12,6 +12,11 @@
 | CUDA | [NCCL P2P](gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md), [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md) | [Standalone GPU FFN](gpu/STANDALONE_FFN_SERVICE.md) |
 | Ascend NPU | [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md), [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md) | [Standalone CAM FFN](npu/STANDALONE_FFN_SERVICE.md) |
 
+The [StepMesh connector guide](gpu/STEPMESH_CONNECTOR_USER_GUIDE.md) describes
+the registered eager path. The [architecture notes](stepmesh/afd-integration-guide.md)
+and [GLM experiment](../examples/glm53-afd/README.md) are earlier design
+materials. The standalone bridge uses a different DeepEP API.
+
 ## Source of truth
 
 Each operational topic has one canonical owner; other guides should link to it

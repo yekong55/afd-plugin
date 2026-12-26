@@ -10,6 +10,7 @@ primary_code_paths:
   - "afd_plugin/v1/worker/ffn_metadata.py"
   - "afd_plugin/v1/worker/ffn_model_runner.py"
   - "afd_plugin/v1/worker/ffn_routed_experts_model_runner.py"
+  - "afd_plugin/v1/worker/routed_schedule.py"
   - "afd_plugin/v1/worker/ffn_worker.py"
   - "afd_plugin/v1/worker/npu/ffn_model_runner.py"
   - "afd_plugin/v1/worker/npu/async_ffn_model_runner.py"
@@ -556,7 +557,8 @@ then aggregated for each FFN rank.
 ### Routed-experts forward
 
 `GPUFFNRoutedExpertsModelRunner` serves connectors that deliver rows already
-routed to the FFN's experts (DeepEP M2N). Routing runs on Attention, so the
+routed to the FFN's experts (DeepEP M2N or StepMesh). Routing runs on
+Attention, so the
 runner skips the DP metadata setup above and sets an empty forward context
 around the layers, which vLLM's Humming kernels read in `apply`.
 
@@ -609,6 +611,12 @@ weighted rows back; at the end of the step it calls
 all-to-all) never runs here. The FFN runs only routed experts: DeepSeek-V2,
 Qwen3.5/3.6 and DeepSeek-V4 run dense layers and shared experts on
 Attention, and Qwen3 MoE rejects models that have them.
+
+StepMesh advertises `immediate_expert_replies` because Attention already
+posted the response buffer. The [immediate reply loop](../../../afd_plugin/v1/worker/routed_schedule.py)
+receives, computes and replies for each active stage before advancing to
+the next one. This also serves the captured combine SM handoff. Eager
+host-blocking collective combines keep their deferred DBO ordering.
 
 ## Role-aware model loading
 

@@ -169,7 +169,8 @@ role ranks equal to DP x TP x PCP, static EP, and a registered AFD model.
 PCP greater than 1 is supported only on text-only DeepSeek V4.1 Async Mega
 Attention. Elastic EP and EPLB are rejected. CUDA V2 accepts `P2pNcclAFDConnector` and
 `DeepEPM2NAFDConnector`, with connector-specific gate and topology rules. When
-DBO or ubatching is enabled, it requires exactly two microbatches.
+DBO or ubatching is enabled, it requires two microbatches except for
+eager StepMesh, which accepts larger explicit microbatch counts.
 See the [runtime matrix](../../support.md#tested-runtime-matrix) for
 tested configurations and known DeepSeek-V2-Lite DBO shutdown failures.
 Ascend V2 accepts synchronous `CAMP2pAFDConnector`, `CAMAsyncAFDConnector`,
