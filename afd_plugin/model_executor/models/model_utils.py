@@ -14,7 +14,7 @@ from afd_plugin import (
 )
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
-    DEEPEP_M2N_CONNECTORS,
+    ROUTED_EXPERTS_CONNECTORS,
     parse_afd_config,
 )
 
@@ -52,8 +52,8 @@ def reject_unsupported_features(
 
 
 def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
-    """Whether the connector (DeepEP M2N) needs Attention to send the top-k routes."""
-    return afd_config.connector in DEEPEP_M2N_CONNECTORS
+    """Whether the connector (DeepEP M2N or StepMesh) needs Attention to send the top-k routes."""
+    return afd_config.connector in ROUTED_EXPERTS_CONNECTORS
 
 
 def has_afd_model_registration(model_config: ModelConfig) -> bool:

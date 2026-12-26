@@ -23,7 +23,7 @@ from vllm.model_executor.models import deepseek_v2 as native
 
 from afd_plugin.config import (
     CAMP2P_CONNECTOR,
-    DEEPEP_M2N_CONNECTORS,
+    ROUTED_EXPERTS_CONNECTORS,
     AFDConfig,
     parse_afd_config,
 )
@@ -333,7 +333,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                     vllm_config=vllm_config,
                     prefix=f"{prefix}.mlp",
                     compute_gate_on_attention=self.compute_gate_on_attention,
-                    sends_routes=afd_config.connector in DEEPEP_M2N_CONNECTORS,
+                    sends_routes=afd_config.connector in ROUTED_EXPERTS_CONNECTORS,
                 )
             elif self.compute_gate_on_attention:
                 self.mlp = native.DeepseekV2MLP(
@@ -358,7 +358,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 if device_type == "npu":
                     native.FusedMoEFactory = fused_moe.FusedMoEFactory
                 moe_config = config
-                if afd_config.connector in DEEPEP_M2N_CONNECTORS:
+                if afd_config.connector in ROUTED_EXPERTS_CONNECTORS:
                     moe_config = copy(config)
                     # HF validates this public field as int, but pinned native
                     # MoE uses only None to omit shared construction (0 builds
@@ -601,7 +601,7 @@ class AFDDeepseekV2ForCausalLM(
                     config=self.config,
                     compute_gate_on_attention=self.afd_config.compute_gate_on_attention,
                     attention_shared_experts=self.afd_config.connector
-                    in DEEPEP_M2N_CONNECTORS,
+                    in ROUTED_EXPERTS_CONNECTORS,
                 ),
             )
         )

@@ -142,6 +142,72 @@ def mrv2_config(monkeypatch):
     return config
 
 
+@pytest.mark.parametrize("role,size", [("attention", 2), ("ffn", 4)])
+def test_stepmesh_eager_routed_workers(mrv2_config, role, size):
+    mrv2_config.additional_config["afd"].update(
+        role=role,
+        connector="StepMeshAFDConnector",
+        compute_gate_on_attention=True,
+        num_attention_ranks=2,
+        num_ffn_ranks=4,
+    )
+    parallel = mrv2_config.parallel_config
+    parallel.data_parallel_size = size
+    parallel.enable_dbo = parallel.use_ubatching = False
+    mrv2_config.model_config.enforce_eager = True
+    policy = validate_gpu_model_runner_v2_config(
+        mrv2_config, expected_role=role, device_type="cuda"
+    )
+    assert not policy.enabled
+
+
+@pytest.mark.parametrize("role,size", [("attention", 2), ("ffn", 4)])
+@pytest.mark.parametrize("stages", [2, 3, 4])
+def test_stepmesh_native_microbatches(mrv2_config, role, size, stages):
+    mrv2_config.additional_config["afd"].update(
+        role=role,
+        connector="StepMeshAFDConnector",
+        compute_gate_on_attention=True,
+        num_attention_ranks=2,
+        num_ffn_ranks=4,
+    )
+    parallel = mrv2_config.parallel_config
+    parallel.data_parallel_size = size
+    parallel.enable_dbo = stages == 2
+    parallel.use_ubatching = True
+    parallel.num_ubatches = stages
+    parallel.ubatch_size = 0 if parallel.enable_dbo else stages
+    mrv2_config.model_config.enforce_eager = True
+    policy = validate_gpu_model_runner_v2_config(
+        mrv2_config, expected_role=role, device_type="cuda"
+    )
+    assert not policy.enabled
+
+
+@pytest.mark.parametrize(
+    "tp,dbo,eager,error",
+    [
+        (2, False, True, "tensor_parallel_size=1"),
+        (1, True, True, "DBO/ubatching"),
+        (1, False, False, "enforce_eager=True"),
+    ],
+)
+def test_stepmesh_rejects_unsupported_modes(mrv2_config, tp, dbo, eager, error):
+    mrv2_config.additional_config["afd"].update(
+        connector="StepMeshAFDConnector",
+        compute_gate_on_attention=True,
+        connector_extra_config={"num_lanes": 1},
+    )
+    parallel = mrv2_config.parallel_config
+    parallel.tensor_parallel_size = tp
+    parallel.enable_dbo = parallel.use_ubatching = dbo
+    mrv2_config.model_config.enforce_eager = eager
+    with pytest.raises(RuntimeError, match=error):
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role="attention", device_type="cuda"
+        )
+
+
 # backend -> (validator, device_type, AFD config defaults for that backend)
 MRV2_BACKENDS = {
     "gpu": (validate_gpu_model_runner_v2_config, "cuda", {}),

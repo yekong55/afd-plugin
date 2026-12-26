@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING, Final
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
-    DEEPEP_M2N_CONNECTORS,
     MEGA_CONNECTOR,
+    ROUTED_EXPERTS_CONNECTORS,
+    STEPMESH_CONNECTOR,
     AFDConfig,
     parse_afd_config,
 )
@@ -47,7 +48,7 @@ VLLM_ASCEND_XLITE_WORKER_FQCN: Final[str] = "vllm_ascend.xlite.xlite_worker.Xlit
 MRV2_NUM_UBATCHES: Final[int] = 2
 GPU_MRV2_CONNECTORS: Final[tuple[str, ...]] = (
     "P2pNcclAFDConnector",
-    *DEEPEP_M2N_CONNECTORS,
+    *ROUTED_EXPERTS_CONNECTORS,
 )
 # Models whose Attention side computes the MoE gate and top-k and sends them
 # with the hidden states, as a routed-experts connector (DeepEP M2N) needs.
@@ -187,7 +188,15 @@ def validate_gpu_model_runner_v2_config(
     # side sends the top-k. Workers validate before the connector joins the AFD
     # world, so both roles fail before any collective instead of one role
     # timing out.
-    if afd_config.connector in DEEPEP_M2N_CONNECTORS:
+    if afd_config.connector == STEPMESH_CONNECTOR:
+        if parallel.tensor_parallel_size != 1:
+            raise RuntimeError("StepMesh requires tensor_parallel_size=1")
+        from afd_plugin.connectors.gpu.stepmesh.layout import StepMeshConfig
+
+        StepMeshConfig.for_parallel(afd_config.connector_extra_config, parallel)
+        if not vllm_config.model_config.enforce_eager:
+            raise RuntimeError("StepMesh requires enforce_eager=True")
+    if afd_config.connector in ROUTED_EXPERTS_CONNECTORS:
         if expected_role == "ffn" and parallel.tensor_parallel_size != 1:
             raise RuntimeError(
                 f"{afd_config.connector} requires FFN tensor_parallel_size=1"
@@ -198,13 +207,13 @@ def validate_gpu_model_runner_v2_config(
             )
         # Accept the native architecture and its role-local AFD alias.
         architectures = vllm_config.model_config.hf_config.architectures
+        supported = ATTENTION_ROUTING_MODEL_ARCHITECTURES
         if not any(
-            architecture.removeprefix("AFD") in ATTENTION_ROUTING_MODEL_ARCHITECTURES
+            architecture.removeprefix("AFD") in supported
             for architecture in architectures
         ):
             raise RuntimeError(
-                f"{afd_config.connector} supports only "
-                f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
+                f"{afd_config.connector} supports only {supported}, got {architectures}"
             )
         # The models check this too, but only after distributed init.
         for architecture in architectures:
@@ -226,8 +235,10 @@ def validate_gpu_model_runner_v2_config(
     ):
         raise RuntimeError("AFD ModelRunnerV2 requires static expert parallelism")
     if (
-        parallel.enable_dbo or parallel.use_ubatching
-    ) and parallel.num_ubatches != MRV2_NUM_UBATCHES:
+        afd_config.connector != STEPMESH_CONNECTOR
+        and (parallel.enable_dbo or parallel.use_ubatching)
+        and parallel.num_ubatches != MRV2_NUM_UBATCHES
+    ):
         raise RuntimeError(
             "AFD ModelRunnerV2 DBO/ubatching requires exactly two microbatches",
         )

@@ -23,7 +23,7 @@ from vllm.model_executor.models import qwen3_moe as native
 from vllm.platforms import current_platform
 
 from afd_plugin.config import (
-    DEEPEP_M2N_CONNECTORS,
+    ROUTED_EXPERTS_CONNECTORS,
     AFDConfig,
     parse_afd_config,
 )
@@ -107,7 +107,7 @@ def _validate_supported_config(
     if afd_config.compute_gate_on_attention and not routes_on_attention:
         raise RuntimeError(
             "AFD Qwen3 MoE requires compute_gate_on_attention=false, except "
-            f"with {' or '.join(DEEPEP_M2N_CONNECTORS)}",
+            f"with {' or '.join(ROUTED_EXPERTS_CONNECTORS)}",
         )
     if routes_on_attention:
         text_config = vllm_config.model_config.hf_text_config

@@ -137,6 +137,15 @@ AFDConnectorFactory.register_connector(
     ),
 )
 AFDConnectorFactory.register_connector(
+    "StepMeshAFDConnector",
+    "afd_plugin.connectors.gpu.stepmesh.connector",
+    "StepMeshAFDConnector",
+    attention_moe_runner=(
+        "afd_plugin.model_executor.ffn.remote",
+        "AFDRoutedExpertsMoERunner",
+    ),
+)
+AFDConnectorFactory.register_connector(
     "DeepEPM2NAFDConnector",
     "afd_plugin.connectors.gpu.deepep_m2n.connector",
     "DeepEPM2NAFDConnector",

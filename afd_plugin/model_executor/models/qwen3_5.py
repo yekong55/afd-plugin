@@ -14,7 +14,7 @@ from vllm.model_executor.models import qwen3_5 as native
 from vllm.model_executor.models import qwen3_next as next_native
 
 from afd_plugin.config import (
-    DEEPEP_M2N_CONNECTORS,
+    ROUTED_EXPERTS_CONNECTORS,
     parse_optional_afd_config,
 )
 from afd_plugin.model_executor.ffn.remote import (
@@ -462,7 +462,7 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         if afd_config.compute_gate_on_attention != routes_on_attention:
             raise RuntimeError(
                 "AFD Qwen3.5/3.6 CUDA requires compute_gate_on_attention=true "
-                f"with {' or '.join(DEEPEP_M2N_CONNECTORS)} and false otherwise",
+                f"with {' or '.join(ROUTED_EXPERTS_CONNECTORS)} and false otherwise",
             )
         # Under M2N, Attention also loads the shared-expert weights.
         if routes_on_attention:

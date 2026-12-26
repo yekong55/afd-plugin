@@ -20,7 +20,7 @@ from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.nvidia import model as native
 
 from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import afd_v4_attention_cls
-from afd_plugin.config import DEEPEP_M2N_CONNECTORS, parse_afd_config
+from afd_plugin.config import ROUTED_EXPERTS_CONNECTORS, parse_afd_config
 from afd_plugin.model_executor.ffn.remote import (
     BUILD_EXPERT_FIXED_ARGS,
     build_expert,
@@ -308,15 +308,15 @@ class AFDDeepseekV4Model(AFDRoutedExpertsModelHooks, native.DeepseekV4Model):
             raise RuntimeError("AFD DeepSeek-V4 supports CUDA only")
         connector = self.afd_config.connector
         routes_on_attention = connector_requires_attention_topk_routing(self.afd_config)
-        if connector not in ("P2pNcclAFDConnector", *DEEPEP_M2N_CONNECTORS):
+        if connector not in ("P2pNcclAFDConnector", *ROUTED_EXPERTS_CONNECTORS):
             raise RuntimeError(
                 "AFD DeepSeek-V4 requires the synchronous P2pNcclAFDConnector "
-                f"or {' or '.join(DEEPEP_M2N_CONNECTORS)}",
+                f"or {' or '.join(ROUTED_EXPERTS_CONNECTORS)}",
             )
         if self.afd_config.compute_gate_on_attention != routes_on_attention:
             raise RuntimeError(
                 "AFD DeepSeek-V4 requires compute_gate_on_attention=true with "
-                f"{' or '.join(DEEPEP_M2N_CONNECTORS)} and false otherwise",
+                f"{' or '.join(ROUTED_EXPERTS_CONNECTORS)} and false otherwise",
             )
         # AFD pins V4's sequence parallelism off (below), so every Attention
         # TP rank would send all the tokens.

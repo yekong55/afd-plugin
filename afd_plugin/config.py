@@ -23,12 +23,17 @@ MEGA_CONNECTOR: Final[str] = "CAMAsyncMegaAFDConnector"
 CAMP2P_CONNECTOR: Final[str] = "CAMP2pAFDConnector"
 DEEPEP_M2N_CONNECTOR: Final[str] = "DeepEPM2NAFDConnector"
 DEEPEP_M2N_CONNECTORS: Final[tuple[str, ...]] = (DEEPEP_M2N_CONNECTOR,)
+STEPMESH_CONNECTOR: Final[str] = "StepMeshAFDConnector"
+ROUTED_EXPERTS_CONNECTORS: Final[tuple[str, ...]] = (
+    *DEEPEP_M2N_CONNECTORS,
+    STEPMESH_CONNECTOR,
+)
 AFDRole = Literal["attention", "ffn"]
 
 SUPPORTED_AFD_ROLES: Final[tuple[str, ...]] = ("attention", "ffn")
 SUPPORTED_AFD_CONNECTORS: Final[tuple[str, ...]] = (
     "P2pNcclAFDConnector",
-    DEEPEP_M2N_CONNECTOR,
+    *ROUTED_EXPERTS_CONNECTORS,
     CAMP2P_CONNECTOR,
     MEGA_CONNECTOR,
     AFD_ASYNC_CONNECTOR,
@@ -344,6 +349,13 @@ def validate_afd_config(
         from afd_plugin.distributed import validate_p2p_topology
 
         validate_p2p_topology(config)
+    if config.connector == STEPMESH_CONNECTOR:
+        from afd_plugin.connectors.gpu.stepmesh.layout import Layout, StepMeshConfig
+
+        if not config.compute_gate_on_attention:
+            raise ValueError("StepMesh requires compute_gate_on_attention=true")
+        Layout(config.num_attention_ranks, config.num_ffn_ranks).environment(config, 0)
+        StepMeshConfig.from_mapping(config.connector_extra_config)
     if not config.host:
         raise ValueError("AFD host must be non-empty")
     if not 0 < config.port < 65536:
