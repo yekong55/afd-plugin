@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+name: StepMesh CPU
+on:
+  pull_request:
+    branches: [develop, 'release/**']
+  push:
+    branches: [develop, 'release/**']
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    name: StepMesh connector CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.2.6 pytest==8.4.2 safetensors==0.6.2 ruff==0.17.8
+      - name: Check connector and GLM fixtures
+        env:
+          OMP_NUM_THREADS: '1'
+        run: |
+          ruff check afd_plugin/connectors/gpu/stepmesh tests/unit/connectors/gpu/stepmesh
+          python -m pytest -rs tests/unit/connectors/gpu/stepmesh tests/unit/config/test_validation.py tests/unit/model_executor/models/test_glm53_moe.py tests/unit/model_executor/models/test_glm53_weights.py

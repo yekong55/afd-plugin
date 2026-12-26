@@ -1,4 +1,9 @@
 <!-- markdownlint-disable -->
+- [ ] Base is yekong55/afd-plugin, targeting develop or the intended release branch.
+- [ ] For StepMesh changes, link the companion PR or tested revision and include
+      CPU results, GPU topology, execution mode and any unverified paths.
+- [ ] Public logs and examples contain no credentials or internal host details.
+
 PLEASE FILL IN THE PR DESCRIPTION AND MAKE SURE THE CHECKLIST ITEMS HAVE BEEN CONSIDERED.
 
 ## Purpose
