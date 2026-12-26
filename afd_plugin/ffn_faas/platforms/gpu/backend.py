@@ -1,44 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""The FFN model composed with the existing GPU M2N runtime.
+"""The FFN model composed with the shared GPU routed runtime.
 
 Imported inside the externally launched F process, after the adapter has
 validated the launch. No vLLM Worker, upstream ModelRunner, EngineCore,
 scheduler, KV cache or complete CausalLM is constructed. Step, graph, DBO and
 transport logic are not re-implemented: they belong to
-``GPUFFNRoutedExpertsModelRunner`` and ``DeepEPM2NAFDConnector``.
+``GPUFFNRoutedExpertsModelRunner`` and the selected connector.
 """
 
 from __future__ import annotations
 
 import threading
 from argparse import Namespace
+from typing import TYPE_CHECKING
 
-import torch
-from vllm.config import set_current_vllm_config
-
-from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NAFDConnector
+from afd_plugin.connectors.base import AFDRoutedExpertsConnector
+from afd_plugin.connectors.gpu.stepmesh.connector import StepMeshAFDConnector
+from afd_plugin.connectors.gpu.stepmesh.control import StepMeshEndOfStreamError
 from afd_plugin.ffn_faas.model_utils import parameter_storage_bytes
 from afd_plugin.ffn_faas.platforms.gpu.environment import GPUFFNEnvironment
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 from afd_plugin.ffn_faas.service import FFNService, ServicePhase
-from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
-from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
-    GPUFFNRoutedExpertsModelRunner,
-)
 from afd_plugin.validation import validate_gpu_model_runner_v2_config
 
+if TYPE_CHECKING:
+    from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
+    from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
+        GPUFFNRoutedExpertsModelRunner,
+    )
 
-class DeepEPM2NFFNBackend:
+
+class _GPUFFNBackend:
     """Keep weights and communication owners until receiver exit is proven.
 
-    Implements the ``FFNBackend`` lifecycle over DeepEP M2N: ``prepare`` runs
+    Implements the ``FFNBackend`` lifecycle over routed transports: ``prepare`` runs
     on the host thread; ``start_receiver``, ``execute_step`` and
     ``receiver_exited`` run on the receiver thread; ``close`` then releases
     the runtime, the compute groups and the weights, in that order.
-    ``cancel_receive`` can end an idle receive because the M2N control plane
-    owns an abortable NCCL group.
+    Cancellation signals the connector control plane before joining the receiver.
     """
+
+    def validate_connector(self, connector: AFDRoutedExpertsConnector) -> None:
+        raise NotImplementedError
+
+    def connection_status(
+        self, connector: AFDRoutedExpertsConnector
+    ) -> dict[str, str | int | bool]:
+        raise NotImplementedError
 
     def __init__(self, settings: GPUFFNConfig, args: Namespace) -> None:
         """Hold the CPU-side launch facts; native work starts in ``prepare``."""
@@ -60,14 +69,13 @@ class DeepEPM2NFFNBackend:
            Worker's GPU ModelRunnerV2 checks, which also resolve the CUDA
            graph policy; no device or weight is touched;
         2. select and check the GPU through that assignment, and the
-           afdEP/DeepGEMM stack;
+           selected transport extension;
         3. create the F-only NCCL world and vLLM's model-parallel groups;
         4. construct the routed-experts runner with that graph policy, which
            creates the connector (no collective yet);
         5. load the FFN model through vLLM's native loader;
-        6. start the connector: the collective M2N handshake with Attention,
-           the model-info check, the NCCL control group, the lanes' DeepEP
-           buffers and the dispatch-kernel precompile.
+        6. initialize the selected transport, pair the ranks and publish
+           transport-specific status only after the handshake completes.
 
         Phases: ``loading`` through step 5 (with ``loaded_experts`` and
         ``total_experts`` after the load), ``connecting`` from step 5 on; the
@@ -76,11 +84,19 @@ class DeepEPM2NFFNBackend:
         payloads, exactly as on the Worker path. Every owner is assigned
         before the next native step, so a failure leaves it reachable.
         """
+        import torch
+        from vllm.config import set_current_vllm_config
+
+        from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
+            GPUFFNRoutedExpertsModelRunner,
+        )
+
         environment = self.environment
         config = environment.build_config(self.args)
-        # No Worker runs here, so admit the deployment as AFDFFNWorker does.
+        # No Worker runs here, so admit the deployment as AFDFFNWorker does,
+        # plus the models that run their FFN on this service only.
         cudagraph_policy = validate_gpu_model_runner_v2_config(
-            config, expected_role="ffn", device_type="cuda"
+            config, expected_role="ffn", device_type="cuda", ffn_service=True
         )
         environment.initialize_device(config)
         environment.initialize_compute(config)
@@ -90,17 +106,14 @@ class DeepEPM2NFFNBackend:
                 environment.device,
                 afd_cudagraph_policy=cudagraph_policy,
             )
-            connector = self.runner.connector
-            if not isinstance(connector, DeepEPM2NAFDConnector):
-                raise TypeError(
-                    f"standalone GPU FFN needs DeepEPM2NAFDConnector, got "
-                    f"{type(connector).__name__}"
-                )
+            connector = self.runner.routed_connector
+            self.validate_connector(connector)
             self.runner.load_model()
             model: RoutedExpertsModel = self.runner.get_model()
             self.model = model
             assert self.runner.experts is not None
-            expert_ids = self.runner.experts.spec.expert_ids
+            spec = self.runner.experts.spec
+            expert_ids = spec.expert_ids
             # vLLM's loader reports no per-expert progress; this rank's experts
             # are all loaded once it returns.
             total_experts = sum(len(ids) for ids in expert_ids.values())
@@ -117,22 +130,16 @@ class DeepEPM2NFFNBackend:
                 parameter_bytes=parameter_bytes,
                 local_expert_first=local_expert_ids[0],
                 local_expert_last=local_expert_ids[-1],
+                # The vLLM experts kernel class; comma-separated if layers differ.
+                experts_kernel=",".join(
+                    sorted({layer["experts"] for layer in spec.descriptor.values()})
+                ),
             )
             self.runner.initialize_afd_connector()
-            assert connector.attn_tp_size is not None
-            assert connector.capacity_tokens_per_rank is not None
-            assert connector.bucket_ladder is not None
-            assert connector.network_plan is not None
             service.phase(
                 ServicePhase.CONNECTING,
-                m2n_paired=True,
-                # The wire format the FFN's experts take.
-                payload_format=connector.payload_format,
-                attn_tp_size=connector.attn_tp_size,
-                capacity_tokens_per_rank=connector.capacity_tokens_per_rank,
-                num_buckets=len(connector.bucket_ladder),
-                network_hybrid=connector.network_plan.hybrid,
                 compute_ep_world_size=environment.ep_group.world_size,
+                **self.connection_status(connector),
             )
 
     def start_receiver(self) -> None:
@@ -159,11 +166,9 @@ class DeepEPM2NFFNBackend:
         """End an idle control receive so a host stop can exit cleanly.
 
         Records the request first, then closes the connector's control plane,
-        which aborts its dedicated NCCL control group; a blocked
-        ``recv_dp_metadata_list`` then raises ``AFDControlPlaneClosedError``
-        and ``execute_step`` returns ``False``. The DeepEP lane buffers keep
-        their own group, so a step already in flight still completes. Same
-        mechanism as ``AFDFFNWorker.stop_ffn_server_loop``.
+        so the idle receiver raises AFDControlPlaneClosedError. M2N aborts
+        its NCCL control group. StepMesh interrupts polling via a local event.
+        Both keep data lanes alive until the receiver exits.
         """
         self._cancel_requested.set()
         if self.runner is not None:
@@ -193,3 +198,70 @@ class DeepEPM2NFFNBackend:
         self.runner.shutdown()
         self.environment.close()
         self.model = None
+
+
+class DeepEPM2NFFNBackend(_GPUFFNBackend):
+    def validate_connector(self, connector: AFDRoutedExpertsConnector) -> None:
+        from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NAFDConnector
+
+        if not isinstance(connector, DeepEPM2NAFDConnector):
+            raise TypeError(
+                "standalone GPU FFN needs DeepEPM2NAFDConnector, "
+                f"got {type(connector).__name__}"
+            )
+
+    def connection_status(
+        self, connector: AFDRoutedExpertsConnector
+    ) -> dict[str, str | int | bool]:
+        from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NAFDConnector
+
+        assert isinstance(connector, DeepEPM2NAFDConnector)
+        assert connector.attn_tp_size is not None
+        assert connector.capacity_tokens_per_rank is not None
+        assert connector.bucket_ladder is not None
+        assert connector.network_plan is not None
+        return {
+            "m2n_paired": True,
+            # The wire format the FFN's experts take.
+            "payload_format": connector.payload_format,
+            "attn_tp_size": connector.attn_tp_size,
+            "capacity_tokens_per_rank": connector.capacity_tokens_per_rank,
+            "num_buckets": len(connector.bucket_ladder),
+            "network_hybrid": connector.network_plan.hybrid,
+        }
+
+
+class StepMeshFFNBackend(_GPUFFNBackend):
+    """Only the A ranks dispatch with DeepEP. F serves directed StepMesh frames."""
+
+    def execute_step(self) -> bool:
+        try:
+            return super().execute_step()
+        except StepMeshEndOfStreamError:
+            return False
+
+    def validate_connector(self, connector: AFDRoutedExpertsConnector) -> None:
+        if not isinstance(connector, StepMeshAFDConnector) or not connector.is_ffn:
+            raise TypeError("gpu-stepmesh needs an FFN StepMeshAFDConnector")
+        if (
+            connector.role_rank != self.settings.rank
+            or connector.ffn_size != self.settings.ffn_ranks
+        ):
+            raise ValueError("StepMesh FFN rank does not match torchrun")
+        if connector.config.num_lanes != self.settings.num_lanes:
+            raise ValueError("StepMesh lane count differs from the service launch")
+
+    def connection_status(
+        self, connector: AFDRoutedExpertsConnector
+    ) -> dict[str, str | int | bool]:
+        assert isinstance(connector, StepMeshAFDConnector)
+        if not connector.is_initialized:
+            raise RuntimeError("StepMesh handshake incomplete")
+        connector.control_plane.register_service()
+        return {
+            "stepmesh_paired": True,
+            "attention_rank": connector.role_rank // connector.layout.peers,
+            "experts_per_ffn": connector.layout.per_ffn,
+            "capacity_tokens_per_rank": connector.limit,
+            "payload_format": "bf16",
+        }

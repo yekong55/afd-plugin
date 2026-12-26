@@ -1,8 +1,235 @@
 # DeepEP、StepMesh 与 GLM-5.3 开发记录
 
-六张 H20 已跑通 GLM-5.3 第 3 层真实权重回放，保留 256 个路由专家和 Top-8。下一步验证 vLLM 双端服务、四层前向与原生专家内核。
+GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
-本记录对应 afd-plugin 基线 `7825a29`、StepMesh 基线 `1a66843` 加各自工作区改动。两者是独立仓库。基线提交只标识开发起点，复现时需带上两边的本地修改和新增文件。配置及依赖见 [StepMesh 使用指南](STEPMESH_CONNECTOR_USER_GUIDE.md) 和 [安装说明](../installation.md)。
+## 第二阶段实测（2026-12-26）
+
+测试基于 afd-plugin `b9846d9` 与 StepMesh `567816d`，两边均包含本次工作区修正。
+211 私有工作目录为 `afd-plugin/phase2-XoGiOZ`。保留了两轮失败日志、独立构建目录
+`smfix`、请求脚本 `client.py` 和三轮输出。实机先应用等效补丁，随后在本地将 rank 计算整理进 Layout。
+
+- vLLM 0.34、DeepEP 1.2.1（73b6ea4）、单机 BF16 Eager、TP1、DP2/EP2。
+  A 使用 GPU 1、6，F 使用 2–5。原生对照在 GPU 7 关闭插件，使用相同四层权重。
+  本机设置 `NCCL_NVLS_ENABLE=0 NCCL_IB_DISABLE=1`，StepMesh 仍使用 ibverbs。
+- 第一轮 scheduler 在 van.cc 检查连续 rank 时退出。StartPS 使用
+  `group_size * node_rank + gpu + offset`。每进程一个实例，令 offset 等于可见设备序号的相反数，保持每组 F 为 0、1。
+- 第二轮非零设备的接收张量被标成 cuda:0。重新编译 StepMesh，让 AFTensorServer 通过
+  STEPMESH_GPU 设置 CUDA 设备，Postoffice 查询和退出屏障使用实例编号。需要两个仓库的修正同时生效。
+- 第三轮四个 F 均报告 ready 和 stepmesh_paired，专家范围依次为 0–63、64–127、128–191、192–255，
+  使用 TritonExperts。容器内相关单测 306 项通过（full.log）。
+
+### 可复现的输出对照
+
+向 `/v1/completions` 依次发送 P、[Q, P 重复拼接 4 次]、P。
+P 为 `[3973,279,1156,71664,6203,6193,13]`，Q 为 `[42,47,110,300,504]`。
+使用 `temperature=0, max_tokens=4, ignore_eos=true, logprobs=5, return_token_ids=true`。
+按 choice.index 排序，比较生成 ID 和对应的 token_logprobs。
+
+| 输入 | 原生与 AFD 共同生成的 token ID | 最大绝对 logprob 差 |
+| --- | --- | --- |
+| P（含末次重放） | 98558, 100324, 41254, 97160 | 0.030477 |
+| Q | 128222, 143962, 83897, 291 | 0.041316 |
+| P × 4 | 20259, 35961, 96977, 50670 | 0.000383 |
+
+首轮 16/16 一致，再用两个并发客户端重放相同请求，累计 48/48 一致。
+`afd.json`、`repeat1.json`、`repeat2.json` 的 SHA-256 相同。
+四个 F 的 completed_batches 从 19 增至 51。该计数包含服务内部批次。
+样例只覆盖三种输入，尚未逐层比较路由、共享专家、合并结果或完整 logits。
+
+### 初次退出失败记录
+
+向 A 启动进程组发送 TERM 后，F 在 control.py 的 store.check 遇到 DistNetworkError，
+四个接收线程报告失败，torchrun 退出码 1。两个 scheduler 和一个 A Worker 需要额外清理。
+已核实测试显存释放。
+
+### 第二阶段停机回归
+
+正常停机时，先停止新请求，向 `vllm serve` 的主进程发送 SIGTERM。保留 F 与两个
+scheduler，等待它们自行退出。避免同时向全组发信号，尤其不要提前停掉 TCPStore 所在的 A0。
+
+1. F 在完成配对后登记接收端。A0 在最后一步之后，用每个已登记 F 的下一个 step 键发送结束标记。
+2. F 按顺序读完元数据并确认结束。只有明确的结束标记或本地取消才算正常退出，意外断连仍上报失败。
+3. A0 最多等待 5 秒收齐确认，随后各组进入 StepMesh 退出屏障，A 释放 DeepEP。该超时只覆盖控制面确认。
+4. 启动脚本给 vLLM 30 秒处理停机，Worker 默认留 15 秒清理，可用 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` 覆盖。
+
+两轮在 211 使用相同端口运行。首轮四个启动进程均退出 0，但 Worker 超过默认 5 秒，
+触发了额外 TERM。改为 15 秒后，第二轮两个执行器均记录 `all workers exited gracefully`。
+四个 F 各完成 35 批，均为 `stopped` 和 `resources_released=true`。A、torchrun 和两个
+scheduler 退出码均为 0，监听端口和测试显存全部释放。两次结果与修复前的 AFD 输出文件哈希相同。
+启动时两个短超时 HTTP 探针断开，状态接口回包记录 BrokenPipeError，后续状态查询正常。
+
+容器 388 项单测通过，覆盖末批排空、本地取消、控制面异常断连。实机正常停机在请求完成后触发，
+尚未验证运行中强制断连、卡死的 RDMA 请求或带在途请求的停机。后续还需逐层对照、DBO2、XBO3/4 和 CUDA Graph 验证。
+
+### 第二阶段逐层对照（vLLM 0.34，Eager）
+
+验证工具仅在测试进程启用。它会将中间张量复制到 CPU，改变执行时序，不能用于性能测量。
+单独启动原生与 AFD 服务，每个服务只发一个指定请求，使用新的空目录，使用冷启动、无缓存命中的单请求和 Eager 模式。
+只给原生服务和 A 端配置采集器，F 端与 scheduler 沿用上文启动脚本。以下命令在仓库根目录执行。
+
+```bash
+umask 077
+TRACE_ROOT=$(mktemp -d)
+export TRACE_ROOT
+mkdir "$TRACE_ROOT/glm_trace-0.1.dist-info"
+printf 'Name: glm-trace\nVersion: 0.1\n' > "$TRACE_ROOT/glm_trace-0.1.dist-info/METADATA"
+printf '[vllm.general_plugins]\nglmtrace = tests.gpu.stepmesh_serve_trace:register\n' \
+  > "$TRACE_ROOT/glm_trace-0.1.dist-info/entry_points.txt"
+export PYTHONPATH="$TRACE_ROOT:$PWD:${PYTHONPATH:-}"
+export GLM_TRACE_PROMPT=3973,279,1156,71664,6203,6193,13
+export GLM_TRACE_STEPS=4
+# 两个服务在不同终端启动，沿用同一 TRACE_ROOT、PYTHONPATH 和输入配置。
+CUDA_VISIBLE_DEVICES="$BASE_GPU" GLM_TRACE_DIR="$TRACE_ROOT/native" VLLM_PLUGINS=glmtrace \
+  vllm serve "$MODEL_PATH" --served-model-name glm4l --host 127.0.0.1 --port 29400 \
+  --dtype bfloat16 --enforce-eager --max-model-len 256 --max-num-seqs 2 \
+  --max-num-batched-tokens 256 --no-enable-prefix-caching --kv-cache-memory-bytes 536870912
+GLM_TRACE_DIR="$TRACE_ROOT/afd" VLLM_PLUGINS=afd,glmtrace \
+  bash recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh attention
+
+for port in 29400 29401; do
+  curl -fsS "http://127.0.0.1:$port/v1/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"glm4l\",\"prompt\":[$GLM_TRACE_PROMPT],\"max_tokens\":4,\"temperature\":0,\"ignore_eos\":true,\"logprobs\":5,\"return_token_ids\":true}"
+done
+python3 -m tests.gpu.stepmesh_serve_compare "$TRACE_ROOT/native" "$TRACE_ROOT/afd" \
+  > "$TRACE_ROOT/report.json"
+```
+
+采集器与 vLLM 0.34 的 NVIDIA DSA 模型类和 MoERunner 私有接口绑定。每个请求捕获一次 prefill
+和三次 decode。每次对照 27 个节点，校验输入 ID 和位置，再按全局专家 ID 对齐 Top-8 权重。
+权重容差沿用单层回放标准，其他浮点张量沿用最大逐 token 相对 L2 ≤ 2% 作为本次筛查阈值。
+logits 覆盖每步用于采样的完整 154880 维向量，额外要求 argmax 相同。检查失败返回非零。
+
+实测基于 afd-plugin `8f39dea` 加测试脚本、StepMesh `ca9f005` 的多卡修复。
+在 211 的 `phase2-XoGiOZ` 目录中，n1/a1 为 P，n2/a2 为 P 拼接 4 次，
+结果为 `a1.report` 和 `a2.report`。两次均为冷启动。8 个前向步骤 × 27 个节点全部通过。
+总计 35 个 prefill 位置、6 个 decode 位置，328 条路由命中 84 个不同专家。
+按 F0–F3 的专家归属统计，分别有 82、58、102、86 条路由。
+
+| 观测节点 | 两轮最大逐 token 相对 L2 |
+| --- | ---: |
+| 0–2 层各采集点、3 层 Attention、MoE 输入、Gate、共享专家、残差 | 0 |
+| Top-8 权重（按专家 ID 对齐，ID 集合全部相同） | 0 |
+| 路由专家聚合结果 | 0.37607% |
+| 第 3 层 MoE 输出 | 0.34408% |
+| 最终归一化 | 0.18794% |
+| 完整 logits | 0.22455% |
+
+8 个生成 token 均与原生相同。首个可见差异在 MoERunner 返回的路由专家聚合张量。
+此处已包含 F 内核、回传、加权和 combine，尚不能据此判定由哪一步引入误差。
+本次没有逐个比对 F 端中间张量，也未覆盖所有专家、并发或微批。
+两轮停机所有角色均退出 0。Windows CPU 上 StepMesh 相关 90 项单测通过。
+
+## 第一阶段：复用官方 GLM 与独立 FFN Service
+
+功能分支 `feature/stepmesh-ffn-service` 从 `develop@83936ae` 分出。合入
+[#759](https://github.com/vllm-project/afd-plugin/pull/759) 和
+[#761](https://github.com/vllm-project/afd-plugin/pull/761) 至 `2552e50`，包含前置 #754。
+多卡服务需重新编译 [StepMesh ca9f005](https://github.com/yekong55/StepMesh/tree/ca9f0050b30a21ad370bc69d5a29d0b880aa2392) 或包含该修复的版本。
+早期单层实验和下文的实机记录使用不同版本，不能代替正式服务验收。
+
+```mermaid
+flowchart LR
+    A[vllm serve / DP2] --> D[原生 GLM DSA 及 Gate]
+    D --> S[共享专家]
+    D --> E[DeepEP dispatch / EP2]
+    E --> P[StepMesh 按 F 分组]
+    P --> F[ffn_faas / 4 个 F 进程]
+    F --> K[原生 LayerExperts]
+    K --> R[StepMesh 回传]
+    R --> C[代理 A 加权和 DeepEP combine]
+    S --> O[合并输出]
+    C --> O
+```
+
+### 实现边界
+
+| 环节 | 复用上游 | 本项目维护 |
+| --- | --- | --- |
+| 模型 | CUDA 使用 deepseek_v32 的原生 DSA、Indexer、Gate、共享专家和角色过滤，NPU 沿用 V2 | 允许 StepMesh 走 routed 接口。当前只接收解码后的 BF16，禁止 MTP 和 CUDA Graph |
+| 专家 | AFDFFNExpertsModel、vLLM 加载器和 FFNRoutedExperts 绑定内核 | 按全局专家号过滤 F 权重，保留原生 Gate 参数，逐层核对 ExpertsSpec 与 Layout 一致，要求 BF16 且 alignment=1 |
+| 服务 | torchrun、FFNService、管理端口、GPU 环境、接收线程、退出与资源释放 | gpu-stepmesh 适配器、扩展检查、启动拓扑与握手状态。只有 M2N 读取 network_plan 和 bucket_ladder |
+| 调度 | 上游 DSA 各微批索引隔离、SM 预算和图填充修正 | 独立 Lane 和立即回包。首轮只跑单阶段 Eager，之后单独验证 Decode DBO2 和 XBO3/4，不切分 Prefill |
+
+GLM 的 F 端不再走 vllm serve FFN Worker。F 端仍需 torchrun 创建四个进程的计算组，
+供原生权重分配和内核初始化。每步专家数据只沿 A/F 定向通道收发，DeepEP 的 EP2
+仅由 A 组成。F 不重复执行路由，也不乘路由权重。Router 已处理缩放，
+代理 A 只按收到的 Top-8 权重加权一次。核对时同时比较专家输出和共享分支相加后的结果。
+
+### 2A4F 启动和验收
+
+先按[用户指南](STEPMESH_CONNECTOR_USER_GUIDE.md)准备扩展、四层 BF16 权重和 RDMA 地址。
+[启动脚本](../../recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh)是单机联调样例，默认使用
+A 卡 0、1 和 F 卡 2 至 5。不要把单专家的 16A256F 拓扑直接套入此六卡脚本。
+
+```bash
+export RDMA_IP=192.0.2.10 MODEL_PATH=/path/to/GLM-5.3-AFD-4L/bf16
+export A_GPUS=0,1 F_GPUS=2,3,4,5
+script=recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh
+for role in scheduler0 scheduler1 attention ffn; do
+  bash "$script" "$role" --dry-run
+done
+```
+
+1. 预演不加载权重。实测前换成 A0 的 RDMA 地址，检查 `nvidia-smi`、端口和可用显存。
+   确认 vLLM 加载本分支插件，A 端使用 DeepEP 1.2.1，A/F 均加载匹配 PyTorch ABI 的定向扩展。
+2. 在四个终端使用相同环境，分别执行 `bash "$script" scheduler0`、
+   `bash "$script" scheduler1`、`bash "$script" ffn` 和 `bash "$script" attention`。
+   两个调度器监听 29181 和 29182，A0 托管 29180 控制面。F 的 torchrun 使用 29550。
+   不要等 F 就绪才启动 A，两者要共同完成握手。脚本不接管其他进程。
+3. 查询本机 29700 至 29703 的 `/status`、`/ready`。每个进程应显示
+   `stepmesh_paired=true`、`compute_ep_world_size=4`、`experts_per_ffn=64`、
+   `payload_format=bf16` 和实际 `experts_kernel`。核对四段专家号和对应的
+   `attention_rank`。若握手阻塞，先查 scheduler、各端容量、层序、可见 GPU 和端口。
+4. A 端监听本机 29401，模型名 glm4l。对同一四层原生 vLLM 基线输入相同 Token，
+   比较 Top-8 ID、配对权重、逐 Token 相对 L2、logprobs 和贪心生成结果。
+   覆盖单请求、空闲 F、热点 F、并发和多轮重复，记录版本与误差。
+5. 请求完成后仅向 A 主进程发送 SIGTERM，核实 F 和 scheduler 按上文停机流程退出。
+   正在执行的原生阻塞调用须另做超时测试。不要把控制面取消视作能中断所有 RDMA 操作。
+
+### 第一阶段本地测试记录
+
+Windows CPU，Python 3.12。服务、连接器、配置、模型映射、GLM 工具、Worker 与
+DSA/微批补丁相关回归 497 通过，28 跳过（缺 vLLM 或未安装插件）。文档契约
+另有 10 项通过。上游 #761 的 24 项多 Pod 脚本用例在该 Python 环境未找到 Bash，
+未计入上述回归。用 Git Bash 单独预演了本项目的四个角色。
+
+新增用例覆盖启动配置、错误的 F 世界大小和 Rank、单专家与多专家的状态上报、
+未配对时拒绝就绪、取消控制面接收，以及不受支持的部署组合。CPU 使用模拟传输，
+无法确认原生 CLI、真实 vLLM 模型构建、GPU 专家加载和推理。新增的原生 CLI 与权重
+过滤测试在装有目标 vLLM 的环境中必须重新执行。M2N 的槽数要求仍为严格相等，
+StepMesh 允许多预留槽位。
+
+```bash
+python -m pytest -rs tests/unit/ffn_faas \
+  tests/unit/config/test_validation.py \
+  tests/unit/connectors/gpu/stepmesh \
+  tests/unit/model_executor/models/test_glm53_moe.py \
+  tests/unit/model_executor/models/test_glm53_weights.py \
+  tests/unit/model_executor/models/test_model_utils.py \
+  tests/unit/package/test_package.py \
+  tests/unit/model_executor/models/test_deepseek_v32_construction.py \
+  tests/unit/model_executor/models/test_deepseek_v32_weight_policy.py \
+  tests/unit/model_executor/models/test_deepseek_v2_construction.py \
+  tests/unit/v1/worker/test_ffn_routed_experts_model_runner.py \
+  tests/unit/compat/patches/test_gpu_deepseek_v32_dbo.py \
+  tests/unit/compat/patches/test_gpu_mrv2_ubatching.py \
+  tests/unit/v1/worker/test_model_runner_v2.py
+python -m pytest -rs tests/unit/package/test_docs_contracts.py
+```
+
+### 0.32 回迁边界
+
+暂不建立 release 分支。候选基线 `6757757` 已有独立 FFN 服务。保留两端相同的
+协议、Layout、容量规划、Token 验证和单 F 多专家映射。移植时使用该分支的服务接口：
+
+| 接口 | 0.34 | 0.32 候选基线 |
+| --- | --- | --- |
+| 连接器初始化 | experts_spec、各层 kernel 描述和对齐 | local_experts 字典，需从各层取专家号与权重布局 |
+| 计算入口 | run_experts(payload, LayerExperts) | run_experts(payload, weights)，核实 Triton 与 w13 布局 |
+| GLM | 原生 CUDA DSA 及 FFNExpertsSpec | 先核实 DSA 模型和算子，再决定回迁范围 |
+
+不要在传输层按版本分叉。先回归单专家，再用 256 专家和 Top-8 验证回迁。
+0.32 未实施，0.34 的 CPU 通过记录不代表其兼容性。
 
 ## 开发过程与验证边界
 
@@ -14,11 +241,11 @@
 | GLM-5.3 | 前四层提取、BF16 转换、角色注册、权重过滤、单层参考计算 | Transformers 5.14.1 在 CPU 上加载四层，缺失、多余、形状不符均为 0 | vLLM 实际加载、专家内核与端到端结果 |
 | 每 F 多专家 | 分组帧、连续专家范围、按 F 分配容量，兼容单专家 | 本地 CPU 模拟通信，覆盖全部专家、空闲 F、热点及多阶段逆序收回 | 多专家微批和双端服务 |
 
-早期 H20 记录使用 PyTorch 2.11.0+cu130、DeepEP 1.2.1+73b6ea4 和 vLLM 0.26.0 的元数据及微批接口。正式 Worker 代码按 vLLM 0.34.0 开发。每次记录都要写清启动入口和实际版本。详见 [H20 历史数据](STEPMESH_CONNECTOR_USER_GUIDE.md#observed-single-node-results)。
+早期 H20 记录使用 PyTorch 2.11.0+cu130、DeepEP 1.2.1+73b6ea4 和 vLLM 0.26.0 的元数据及微批接口。正式服务代码按 vLLM 0.34.0 开发。每次记录都要写清启动入口和实际版本。详见 [H20 历史数据](STEPMESH_CONNECTOR_USER_GUIDE.md#observed-single-node-results)。
 
 ## 谁负责路由，谁持有权重
 
-A、F 分别表示 Attention 和 FFN Worker。TP1 下每个 Worker 用一张 GPU。F 端利用静态 EP 划分权重，逐层收到本地专家的输入后直接计算和回传。专家路由的 All-to-All 在 A 组内进行。
+A、F 分别表示 Attention Worker 和独立 FFN 服务进程。TP1 下每个进程 用一张 GPU。F 端利用静态 EP 划分权重，逐层收到本地专家的输入后直接计算和回传。专家路由的 All-to-All 在 A 组内进行。
 
 | A | 代理的全局专家 | F | 组内 server_rank | F 持有的全局专家 |
 | --- | --- | --- | --- | --- |
@@ -53,8 +280,8 @@ sequenceDiagram
 
 | 问题 | 代码入口 | 需要保持的行为 |
 | --- | --- | --- |
-| A/F 模型选择 | [模型映射](../../afd_plugin/model_executor/models/model_utils.py)、[GLM 实现](../../afd_plugin/model_executor/models/deepseek_v2.py)、[配置校验](../../afd_plugin/validation.py) | A 保留 Dense、Router、共享专家。F 按全局区间选权重，原生模块还会加载 gate 参数 |
-| 正式 F 服务 | [AFDFFNWorker](../../afd_plugin/v1/worker/ffn_worker.py)、[RoutedExperts Runner](../../afd_plugin/v1/worker/ffn_routed_experts_model_runner.py) | vLLM Worker 选择 FFN 专家模型，逐层校验实际 expert_ids 和分配范围 |
+| A/F 模型选择 | [模型映射](../../afd_plugin/model_executor/models/model_utils.py)、[GLM 实现](../../afd_plugin/model_executor/models/deepseek_v32.py)、[配置校验](../../afd_plugin/validation.py) | A 保留 Dense、Router、共享专家。F 按全局区间选权重，原生模块还会加载 gate 参数 |
+| 正式 F 服务 | [StepMeshFFNBackend](../../afd_plugin/ffn_faas/platforms/gpu/backend.py)、[RoutedExperts Runner](../../afd_plugin/v1/worker/ffn_routed_experts_model_runner.py) | 独立服务选择 FFN 专家模型，逐层校验实际 expert_ids 和分配范围 |
 | 进程和地址 | [布局](../../afd_plugin/connectors/gpu/stepmesh/layout.py)、[控制面](../../afd_plugin/connectors/gpu/stepmesh/control.py) | 每个 A 一个 scheduler。所有进程在启动时核对拓扑、专家数、层、宽度、TopK、容量与 Lane 数 |
 | 路由与聚合 | [DeepEP](../../afd_plugin/connectors/gpu/stepmesh/deepep_comm.py)、[连接器](../../afd_plugin/connectors/gpu/stepmesh/connector.py) | 每个有效 TopK 路由展开一行，返回后每条只加权一次 |
 | 定向收发 | [传输](../../afd_plugin/connectors/gpu/stepmesh/transport.py)、[帧格式](../../afd_plugin/connectors/gpu/stepmesh/protocol.py) | 一个 F 每层每阶段一次 push_pull，回包的分组与请求一致 |
@@ -105,7 +332,7 @@ python -m tests.gpu.stepmesh_ep2 --host 192.0.2.10 --gpus 0,1,2,3,4,5 \
 
 可继续离线推进的工作按依赖排序如下。
 
-1. 准备 vLLM 0.34.0 双端服务启动和结果采集脚本。验收时检查每个 F 的加载区间、层号和进程实际可见的设备。
+1. 在双端启动样例基础上补充自动结果采集脚本。验收时检查每个 F 的加载区间、层号和进程实际可见的设备。
 2. 扩展真实回放到多阶段，覆盖不等长切分、单阶段回退与恢复。现有 GLM 回放只接受单阶段。
 3. 给等待回包、F 端阻塞接收与退出增加故障注入，检查超时后能定位角色、层和阶段。
 4. 评估 F 端固定地址的分桶计算和 CUDA Graph。当前路径仍有动态分组、主机读取和阻塞等待，完整图回放待开发。

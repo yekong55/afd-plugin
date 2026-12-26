@@ -3,6 +3,7 @@ title: FFN runtime
 kind: module
 status: draft
 owners:
+  - "@yekong55"
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
 primary_code_paths:
@@ -34,6 +35,7 @@ validation_paths:
   - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/recipe/test_gpu_colocation_launcher.py"
+  - "tests/unit/recipe/test_gpu_pd_multipod_launcher.py"
   - "tests/unit/recipe/test_gpu_disaggregation_launcher.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
@@ -168,6 +170,12 @@ native work retains all owners until whole-pair process isolation. A host
 See the [standalone service guide](../../npu/STANDALONE_FFN_SERVICE.md) for
 supported configuration, launch and shutdown behavior.
 
+The experimental `gpu-stepmesh` adapter shares the standalone GPU lifecycle
+and the routed runner. It checks F rank ownership, static expert placement
+and lane capacity before pairing. Its status reports the proxy Attention rank
+and local expert count. Cancellation uses the StepMesh control event.
+See the [StepMesh guide](../../gpu/STEPMESH_CONNECTOR_USER_GUIDE.md).
+
 CUDA routed-experts models over `DeepEPM2NAFDConnector` have a GPU standalone
 F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
 
@@ -241,8 +249,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 25 recipes,
-63 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 31 recipes,
+77 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -268,18 +276,34 @@ table marks service cases.
 | Qwen3-30B-A3B | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | Qwen3-30B-A3B | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
+| Qwen3-30B-A3B, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f` |
+| Qwen3-30B-A3B-FP8, FFN `--moe-backend auto` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-fp8-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend humming` | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-humming-graph-2a2f` |
 | Qwen3-30B-A3B-FP8, FFN `--moe-backend marlin` (`standard` wire) | 2A2F | – | V | – | – | `afd-deepep-m2n-faas-marlin-graph-2a2f` |
 | DeepSeek-V2-Lite | 2A2F | S | S | – | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
 | DeepSeek-V2-Lite | 2A2F, Attention TP2 | S | S | – | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F | V | V | – | V | `afd-deepep-m2n-nccl-{eager,graph,graph-dbo}-2a2f`, `2a2f_graph_dp2tp1_nccl.sh` |
+| DeepSeek-V2-Lite, `transport: nccl` | 2A2F, Attention TP2 | – | V | – | – | `afd-deepep-m2n-nccl-graph-tp2-2a2f` |
 | DeepSeek-V2-Lite | 2P1A1F | – | – | R | R | `2p1a1f_{eager,graph}_dbo.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
+| GLM-5.3-MXFP4xFP8, FFN `--moe-backend auto` | 4A4F | V | V | – | V | `afd-deepep-m2n-faas-{eager,graph,graph-dbo,graph-mtp,graph-mtp-dbo}-4a4f` |
+| GLM-5.3 (block-128 FP8), FFN `--moe-backend auto` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F`; two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 | Gemma-4-26B-A4B | 2A2F | V | V | – | – | `afd-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. Gemma 4 has no DBO or
 Attention TP2 rows because its adapter rejects both.
+The GLM-5.3-MXFP4xFP8 row's 8-GPU cases run outside CI. vLLM's `auto` runs its
+experts as W4A8: on SM90 with Humming, which has not run on the FFN service yet; on
+SM100 with TRT-LLM (BF16 payload), where the graph cases (with DBO, MTP and
+both) pass on two GB200 trays. The cases pass Attention
+`--quantization-config '{"linear":{"activation":null}}'` (BF16 inputs for the
+linear layers): on SM100 vLLM 0.34 has no kernel for the checkpoint's block-FP8
+ones.
+The `graph-mtp` cases and the GLM-5.3 MTP recipes add MTP (3 draft tokens) on
+Attention, which this matrix has no column for. GLM-5.x runs its FFN on the service
+only; the `vllm serve` FFN Worker is rejected.
 
 ### P2P
 
@@ -314,19 +338,21 @@ Runs without AFD, kept as references.
 | Gemma-4-26B-A4B | DP4 | eager, graph | `baseline-{eager,graph}` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
 | DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
+| GLM-5.3-MXFP4xFP8 | DP8 | eager | `baseline-eager` |
+| GLM-5.3 (block-128 FP8) | P/D: DP8 instances over several pods | eager prefill, graph decode, optional MTP | `multipod_pd_fp8.sh`, `multipod_pd_mtp_fp8.sh` |
 
 ### Gaps
 
-- **FP8.** No recipe or E2E case runs block-FP8 experts on DeepGEMM; the FFN
-  service's GPU test does, and the Qwen3-30B-A3B-FP8 cases run Humming and
-  Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is
-  `fp8_block128_fp32` on Hopper. Where DeepGEMM takes packed UE8M0 scales
-  (Blackwell) or a kernel takes transposed scales, the payload falls back to
-  BF16; the service's `/status` reports the `payload_format` in use.
+- **FP8.** Only the GLM-5.3 multi-pod recipes run GLM's block-FP8 experts; no
+  E2E case does. The Qwen3-30B-A3B-FP8 cases run block-FP8 experts on vLLM's
+  `auto` kernel, Humming and Marlin. With `--moe-backend deep_gemm` on the FFN, the payload is `fp8_block128_fp32` on Hopper. Where
+  DeepGEMM takes packed UE8M0 scales (Blackwell) or a kernel takes transposed
+  scales, the payload falls back to BF16; the service's `/status` reports the
+  `payload_format` in use.
 - **`--ubatch-size 2`.** No recipe or case runs it.
-- **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
-  GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
-  in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
+  DeepEP M2N refuses it at startup (it is not in
+  `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
 - **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
   runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
   kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the

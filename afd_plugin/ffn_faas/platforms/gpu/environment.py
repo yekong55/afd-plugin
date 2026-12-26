@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from afd_plugin.config import STEPMESH_CONNECTOR
 from afd_plugin.ffn_faas.platforms.environment import FFNEnvironmentBase
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 from afd_plugin.ffn_faas.platforms.launch import reassert_external_launcher
@@ -20,6 +21,7 @@ from afd_plugin.ffn_faas.platforms.launch import reassert_external_launcher
 if TYPE_CHECKING:
     from argparse import Namespace
 
+    import torch
     from vllm.config import VllmConfig
 
 # The connector imports its transport's library lazily, so a missing package
@@ -27,8 +29,6 @@ if TYPE_CHECKING:
 # imports it before loading weights.
 # Set by torchrun: rendezvous in its workers join the agent's TCP store.
 TORCHELASTIC_AGENT_STORE_ENV = "TORCHELASTIC_USE_AGENT_STORE"
-# vLLM's GPU Worker gives DBO two workspace slots.
-DBO_WORKSPACE_UBATCHES = 2
 
 
 class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
@@ -49,14 +49,13 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
 
         Requires the ``torchrun`` environment to still match the settings and
         no pre-initialized ``torch.distributed`` or vLLM model-parallel state,
-        so this process never adopts groups it does not own. Parses the
-        connector options as the connector will and imports the selected
-        transport (``transport``, afdEP-comm by default) through the
-        connector's own loader, so an invalid option or a missing package
-        fails before any weight is read. Maps ``LOCAL_RANK``
+        so this process never adopts groups it does not own. Check the
+        StepMesh extension or the selected M2N transport before loading
+        weights. Maps ``LOCAL_RANK``
         to the visible GPU the way vLLM's GPU Worker does: first registers the
         ``--device-ids`` assignment that ``config`` resolved, then maps through
-        it (and ``CUDA_VISIBLE_DEVICES``). Requires SM90 or newer.
+        it (and ``CUDA_VISIBLE_DEVICES``). Requires the transport's GPU
+        generation (SM90 or newer for afdEP-comm, SM80 for NCCL).
         """
         self.require_uninitialized()
         self.require_launcher_environment()
@@ -65,15 +64,6 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         import torch
         from vllm.platforms import current_platform
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
-
-        from afd_plugin.connectors.gpu.deepep_m2n.connector import (
-            MIN_SM_MAJOR,
-            DeepEPM2NConfig,
-        )
-        from afd_plugin.connectors.gpu.deepep_m2n.transport import load_transport
-
-        connector_config = DeepEPM2NConfig.from_mapping(settings.connector_extra_config)
-        load_transport(connector_config.transport)
 
         # Same step as vLLM's GPU Worker.init_device: register --device-ids
         # before mapping the local rank to a device.
@@ -86,13 +76,43 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
             settings.local_rank
         )
         device = torch.device("cuda", visible_index)
-        major, minor = torch.cuda.get_device_capability(device)
-        if major < MIN_SM_MAJOR:
-            raise RuntimeError(
-                f"DeepEP M2N needs SM{MIN_SM_MAJOR}0 or newer, got SM{major}{minor}"
-            )
+        if settings.connector == STEPMESH_CONNECTOR:
+            # Verify the F-side extension ABI before loading weights. mesh.init
+            # must wait for the connector to set rank-specific DMLC variables.
+            import fserver_lib as mesh
+
+            for method in (
+                "init",
+                "register_recv_buffer",
+                "barrier",
+                "get_batch",
+                "respond",
+                "stop",
+            ):
+                if not callable(getattr(mesh, method, None)):
+                    raise RuntimeError(f"StepMesh extension missing {method}")
+        else:
+            self._check_m2n_device(device)
         torch.accelerator.set_device_index(device)
         self._device = device
+
+    def _check_m2n_device(self, device: torch.device) -> None:
+        import torch
+
+        from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NConfig
+        from afd_plugin.connectors.gpu.deepep_m2n.transport import load_transport
+
+        connector_config = DeepEPM2NConfig.from_mapping(
+            self.settings.connector_extra_config
+        )
+        transport = load_transport(connector_config.transport)
+        major, minor = torch.cuda.get_device_capability(device)
+        if (major, minor) < transport.traits.min_compute_capability:
+            need_major, need_minor = transport.traits.min_compute_capability
+            raise RuntimeError(
+                f"DeepEP M2N transport {connector_config.transport!r} needs "
+                f"SM{need_major}{need_minor} or newer, got SM{major}{minor}"
+            )
 
     def build_config(self, args: Namespace) -> VllmConfig:
         """Build the F-only ``VllmConfig`` exactly as the GPU FFN Worker sees it.
@@ -167,7 +187,7 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         # Same slot count as Worker._init_workspace_and_model_runner.
         init_workspace_manager(
             self._device,
-            DBO_WORKSPACE_UBATCHES if config.parallel_config.enable_dbo else 1,
+            self.settings.stages,
         )
 
     def activate_thread(self) -> None:

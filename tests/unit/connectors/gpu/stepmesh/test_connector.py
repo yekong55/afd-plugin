@@ -246,6 +246,58 @@ def test_ep2_four_ffn_top8_all_experts_and_hot_peer(peers, metadata, tmp_path):
     assert peers[5].max_received_rows == (256, 1)
 
 
+def test_service_drains_last_step_before_store_owner_exits(peers, metadata):
+    from afd_plugin.connectors.gpu.stepmesh.control import StepMeshEndOfStreamError
+    from tests.unit.fakes.stepmesh import parallel
+
+    owner = peers[0].control_plane
+    receivers = [peer.control_plane for peer in peers[2:]]
+    for receiver in receivers:
+        receiver.register_service()
+    payload = metadata.AFDControlPayload(
+        {0: metadata.AFDDPMetadata(torch.tensor([3, 2]))}, False, False
+    )
+    owner.send_dp_metadata_list(payload)
+
+    def drain(control):
+        if control is owner:
+            control.close()
+            return
+        control.recv_dp_metadata_list()
+        assert control.step == 1
+        with pytest.raises(StepMeshEndOfStreamError):
+            control.recv_dp_metadata_list()
+        assert control.closed.is_set()
+        control.close()
+
+    parallel(drain, [owner, *receivers])
+    assert all(control.store is None for control in [owner, *receivers])
+
+
+def test_store_failure_is_not_a_graceful_stop(peers, monkeypatch):
+    receiver = peers[2].control_plane
+    receiver.register_service()
+
+    class BrokenStore:
+        def check(self, keys):
+            raise ConnectionResetError("peer lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receiver, "store", BrokenStore())
+        with pytest.raises(ConnectionResetError, match="peer lost"):
+            receiver.recv_dp_metadata_list()
+    receiver.close()
+
+
+def test_service_local_cancel_before_attention_close(peers):
+    receiver = peers[2].control_plane
+    receiver.register_service()
+    receiver.close()
+    peers[0].control_plane.close()
+    with pytest.raises(AFDControlPlaneClosedError):
+        receiver.recv_dp_metadata_list()
+
+
 def test_worker_control_delivery_and_cancellation(peers, metadata):
     payload = metadata.AFDControlPayload(
         {0: metadata.AFDDPMetadata(torch.tensor([3, 2]))}, False, False
@@ -397,3 +449,30 @@ def test_ep2_swiglu_matches_dense_reference(peers, stages, check_tokens):
         check_tokens=check_tokens,
     )
     assert parallel(run, peers) == [0.0] * 6
+
+
+@pytest.mark.parametrize(
+    "peers", [(2, (3,), 4, 4, 2), (2, (3,), 4, 256, 8)], indirect=True
+)
+def test_service_reports_actual_paired_experts_and_cancels_control_receive(peers):
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from afd_plugin.config import STEPMESH_CONNECTOR
+    from afd_plugin.ffn_faas.platforms.gpu.backend import StepMeshFFNBackend
+    from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
+
+    for rank, peer in enumerate(peers[2:]):
+        settings = GPUFFNConfig(
+            model="glm", ffn_ranks=4, rank=rank, connector=STEPMESH_CONNECTOR, dbo=True
+        )
+        backend = StepMeshFFNBackend(settings, Namespace())
+        backend.validate_connector(peer)
+        status = backend.connection_status(peer)
+        assert status["stepmesh_paired"] and status["payload_format"] == "bf16"
+        assert status["attention_rank"] == rank // 2
+        assert status["experts_per_ffn"] == peer.layout.experts // 4
+        backend.runner = SimpleNamespace(connector=peer)
+        backend.cancel_receive()
+        with pytest.raises(AFDControlPlaneClosedError):
+            peer.control_plane.recv_dp_metadata_list()

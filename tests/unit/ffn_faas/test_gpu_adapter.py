@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ import pytest
 from afd_plugin.ffn_faas.platforms import get_platform_adapter
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-NATIVE_MODULES = ("torch", "vllm", "afdep", "deep_gemm")
+NATIVE_MODULES = ("torch", "vllm", "afdep", "deep_gemm", "deep_ep", "fserver_lib")
 GRAPH = ("--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}')
 HUB_MODEL_ID = "Qwen/Qwen3-30B-A3B"
 
@@ -74,7 +75,7 @@ def test_backend_selection_imports_no_native_stack():
     script = (
         "import json, sys; "
         "from afd_plugin.ffn_faas.platforms import get_platform_adapter; "
-        "get_platform_adapter('gpu-deepep-m2n'); "
+        "get_platform_adapter('gpu-deepep-m2n'); get_platform_adapter('gpu-stepmesh'); "
         f"print(json.dumps([m for m in {NATIVE_MODULES!r} if m in sys.modules]))"
     )
     result = subprocess.run(
@@ -234,3 +235,115 @@ def test_one_ffn_rank_leaves_the_data_parallel_rank_to_vllm(monkeypatch, configu
     engine_args = EngineArgs.from_cli_args(args)
     assert engine_args.data_parallel_rank is None
     assert not engine_args.data_parallel_external_lb
+
+
+@pytest.fixture
+def stepmesh_launch(monkeypatch, tmp_path):
+    """Exercise real CLI policy and rank resolution without vLLM or CUDA."""
+
+    def launch(*, rank=2, size=4, lanes=None, **overrides):
+        for key, value in (("RANK", rank), ("WORLD_SIZE", size), ("LOCAL_RANK", rank)):
+            monkeypatch.setenv(key, str(value))
+        config = json.loads(
+            _afd_config(
+                connector="StepMeshAFDConnector",
+                num_ffn_ranks=size,
+                connector_extra_config={} if lanes is None else {"num_lanes": lanes},
+            )
+        )
+        args = Namespace(
+            model_tag=str(tmp_path),
+            additional_config=config,
+            data_parallel_rank=None,
+            data_parallel_size=size,
+            tensor_parallel_size=1,
+            enable_expert_parallel=True,
+            distributed_executor_backend="external_launcher",
+            enforce_eager=True,
+            enable_dbo=False,
+            ubatch_size=0,
+            receiver_shutdown_timeout=5.0,
+        )
+        vars(args).update(overrides)
+        return get_platform_adapter("gpu-stepmesh").configure(args)
+
+    return launch
+
+
+@pytest.mark.parametrize(
+    "dbo,ubatch,lanes", [(False, 0, 1), (True, 0, 2), (False, 3, 3), (False, 4, 4)]
+)
+def test_stepmesh_launch_reports_its_transport_and_stages(
+    stepmesh_launch, dbo, ubatch, lanes
+):
+    launch = stepmesh_launch(enable_dbo=dbo, ubatch_size=ubatch)
+    assert launch.backend_name == "StepMeshAFDConnector"
+    assert (launch.rank, launch.local_rank) == (2, 2)
+    assert launch.initial_status == {
+        "graph_mode": "eager",
+        "dbo": dbo,
+        "num_lanes": lanes,
+        "stepmesh_paired": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "args,error",
+    [
+        ({"enforce_eager": False}, "enforce-eager"),
+        ({"enable_expert_parallel": False}, "expert-parallel"),
+        ({"tensor_parallel_size": 2}, "tensor-parallel-size"),
+        ({"data_parallel_size": 2}, "WORLD_SIZE"),
+        ({"enable_dbo": True, "lanes": 1}, "num_lanes"),
+        ({"ubatch_size": 3, "lanes": 2}, "num_lanes"),
+        ({"additional_config": json.loads(_afd_config())}, "requires StepMesh"),
+    ],
+)
+def test_stepmesh_rejects_mismatched_launch_before_device(stepmesh_launch, args, error):
+    with pytest.raises(ValueError, match=error):
+        stepmesh_launch(**args)
+
+
+@pytest.mark.parametrize("count", [4, 256])
+def test_stepmesh_backend_rejects_unpaired_or_wrong_rank(stepmesh_launch, count):
+    pytest.importorskip("torch")
+    from afd_plugin.config import parse_afd_config
+    from afd_plugin.connectors.factory import AFDConnectorFactory
+    from tests.unit.fakes.stepmesh import config
+
+    backend = stepmesh_launch(lanes=2).backend_factory()
+    model = config(True, 2)
+    model.model_config.get_num_experts = lambda: count
+    connector = AFDConnectorFactory.create_connector(
+        2, 2, model, parse_afd_config(model)
+    )
+    backend.validate_connector(connector)
+    with pytest.raises(RuntimeError, match="handshake incomplete"):
+        backend.connection_status(connector)
+    with pytest.raises(ValueError, match="rank"):
+        stepmesh_launch(rank=1, lanes=2).backend_factory().validate_connector(connector)
+
+
+def test_stepmesh_service_with_native_engine_parser(launch_env, tmp_path):
+    pytest.importorskip("vllm")
+    from afd_plugin.ffn_faas.__main__ import create_parser
+
+    adapter = get_platform_adapter("gpu-stepmesh")
+    args = create_parser(adapter).parse_args(
+        [
+            "serve",
+            str(tmp_path),
+            "--backend",
+            "gpu-stepmesh",
+            "--enable-expert-parallel",
+            "--data-parallel-size",
+            "2",
+            "--enforce-eager",
+            "--additional-config",
+            _afd_config(connector="StepMeshAFDConnector"),
+        ]
+    )
+    launch = adapter.configure(args)
+    assert args.data_parallel_rank == 1
+    assert args.enable_ep_weight_filter and args.skip_tokenizer_init
+    assert launch.initial_status["num_lanes"] == 1

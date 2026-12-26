@@ -1,5 +1,7 @@
 # AFD documentation
 
+See the [fork contribution guide](../CONTRIBUTING.md) for review and release conventions.
+
 ## Deploy and use
 
 1. [Install](installation.md) the pinned CUDA or Ascend environment.
