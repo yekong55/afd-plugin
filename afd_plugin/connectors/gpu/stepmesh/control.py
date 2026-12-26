@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""Step boundaries and startup agreement. No expert rows travel through TCPStore."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from threading import Event
+from typing import TYPE_CHECKING
+
+from afd_plugin.connectors.base import AFDControlPlane, AFDControlPlaneClosedError
+
+if TYPE_CHECKING:
+    from torch.distributed import Store
+
+    from afd_plugin.config import AFDConfig
+    from afd_plugin.connectors.metadata import AFDControlPayload
+
+POLL_SECONDS = 0.01
+
+
+class ControlPlane(AFDControlPlane):
+    def __init__(self, afd: AFDConfig, rank: int, num_lanes: int):
+        self.afd = afd
+        self.rank = rank
+        self.num_lanes = num_lanes
+        self.active_stages = num_lanes
+        self.store: Store | None = None
+        self.closed = Event()
+        self.step = 0
+
+    def connect(
+        self,
+        layers: tuple[int, ...],
+        width: int,
+        top_k: int,
+        capacity: int,
+        experts: int,
+    ) -> None:
+        from torch.distributed import TCPStore
+
+        n = self.afd.num_attention_ranks
+        size = n + self.afd.num_ffn_ranks
+        index = self.rank if self.afd.is_attention_server else n + self.rank
+        store = TCPStore(
+            self.afd.host,
+            self.afd.port,
+            size,
+            index == 0,
+            timeout=timedelta(seconds=self.afd.afd_process_group_timeout_s),
+        )
+        self.store = store
+        schema = json.dumps(
+            [n, size, layers, width, top_k, capacity, self.num_lanes, experts]
+        ).encode()
+        keys = [f"schema/{i}" for i in range(size)]
+        store.set(keys[index], schema)
+        store.wait(keys)
+        if any(store.get(key) != schema for key in keys):
+            raise ValueError(
+                "StepMesh ranks disagree on layers, topology or buffer sizes"
+            )
+
+    def update_state_from_dp_metadata(self, payload: AFDControlPayload) -> None:
+        if payload.is_graph_capturing or payload.is_graph_replaying:
+            raise ValueError("StepMesh requires eager execution")
+        stages = sorted(payload.dp_metadata_list)
+        if (
+            not stages
+            or stages != list(range(len(stages)))
+            or len(stages) > self.num_lanes
+        ):
+            raise ValueError(
+                "StepMesh requires contiguous stages from zero within configured lanes"
+            )
+        # vLLM falls back to a single stage below the microbatch thresholds.
+        self.active_stages = len(stages)
+
+    def _require_store(self) -> Store:
+        if self.closed.is_set():
+            raise AFDControlPlaneClosedError("StepMesh control plane closed")
+        if self.store is None:
+            raise RuntimeError("StepMesh control plane is not initialized")
+        return self.store
+
+    def send_dp_metadata_list(self, payload: AFDControlPayload) -> None:
+        from afd_plugin.connectors.metadata import encode_control_payload
+
+        self.update_state_from_dp_metadata(payload)
+        if self.afd.is_ffn_server or self.rank != 0:
+            return
+        store = self._require_store()
+        data = encode_control_payload(payload)
+        for f in range(self.afd.num_ffn_ranks):
+            store.set(f"step/{f}/{self.step}", data)
+        self.step += 1
+
+    def recv_dp_metadata_list(self) -> AFDControlPayload:
+        from afd_plugin.connectors.metadata import decode_control_payload
+
+        if not self.afd.is_ffn_server:
+            raise RuntimeError("only FFN can receive step metadata")
+        store = self._require_store()
+        key = f"step/{self.rank}/{self.step}"
+        while not store.check([key]):
+            if self.closed.wait(POLL_SECONDS):
+                raise AFDControlPlaneClosedError("StepMesh control plane closed")
+        payload = decode_control_payload(store.get(key))
+        store.delete_key(key)
+        self.step += 1
+        self.update_state_from_dp_metadata(payload)
+        return payload
+
+    def close(self) -> None:
+        self.closed.set()
+        self.store = None
