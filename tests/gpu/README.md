@@ -11,6 +11,7 @@ M2N suite and `test_ffn_faas_gpu.py` on four H100 GPUs
 
 | File | Needs | Purpose |
 | --- | --- | --- |
+| [`stepmesh_ep2.py`](../../docs/gpu/STEPMESH_CONNECTOR_USER_GUIDE.md#single-node-2a4f-check) | 6 idle CUDA GPUs, vLLM, DeepEP 1.2.1 and directed StepMesh with RDMA | Two Attention ranks and four experts, eager multi-stage routing, dense SwiGLU checks and [fixed-work timing with optional NVTX](../../docs/gpu/STEPMESH_CONNECTOR_USER_GUIDE.md#fixed-work-benchmark) |
 | `test_deepep_m2n_gpu.py` | pytest, up to 4 SM90+ GPUs on one node | Dispatch, expert compute and combine checked against references, in eager mode, with two lanes (DBO), under `torch.compile`, and after CUDA-graph replay |
 | `test_expert_ids_gpu.py` | pytest, 1 GPU, vLLM | The routed-experts FFN's Triton local -> global expert id kernel matches the torch rule (live-row counts, sentinel ids, int32/int64) and replays in a CUDA graph |
 | `test_capture_edges.py` | pytest, 1 GPU, `cuda-bindings` | The launch-started capture edge (`capture_edges.py`, used by `combine_sm_handoff`): added to the capturing stream, kept across an event wait, consumed by the gate kernel so the stream can allocate, and the graph replays correctly |
