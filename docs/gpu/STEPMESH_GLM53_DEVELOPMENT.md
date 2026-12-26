@@ -1,13 +1,72 @@
 # DeepEP、StepMesh 与 GLM-5.3 开发记录
 
-六张 H20 已跑通 GLM-5.3 第 3 层真实权重回放，保留 256 个路由专家和 Top-8。下一步验证独立 FFN 服务、四层前向与原生专家内核。
+GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 输出对照、协调停机和同端口重启。
+
+## 第二阶段实测（2026-12-26）
+
+测试基于 afd-plugin `b9846d9` 与 StepMesh `567816d`，两边均包含本次工作区修正。
+211 私有工作目录为 `afd-plugin/phase2-XoGiOZ`。保留了两轮失败日志、独立构建目录
+`smfix`、请求脚本 `client.py` 和三轮输出。实机先应用等效补丁，随后在本地将 rank 计算整理进 Layout。
+
+- vLLM 0.34、DeepEP 1.2.1（73b6ea4）、单机 BF16 Eager、TP1、DP2/EP2。
+  A 使用 GPU 1、6，F 使用 2–5。原生对照在 GPU 7 关闭插件，使用相同四层权重。
+  本机设置 `NCCL_NVLS_ENABLE=0 NCCL_IB_DISABLE=1`，StepMesh 仍使用 ibverbs。
+- 第一轮 scheduler 在 van.cc 检查连续 rank 时退出。StartPS 使用
+  `group_size * node_rank + gpu + offset`。每进程一个实例，令 offset 等于可见设备序号的相反数，保持每组 F 为 0、1。
+- 第二轮非零设备的接收张量被标成 cuda:0。重新编译 StepMesh，让 AFTensorServer 通过
+  STEPMESH_GPU 设置 CUDA 设备，Postoffice 查询和退出屏障使用实例编号。需要两个仓库的修正同时生效。
+- 第三轮四个 F 均报告 ready 和 stepmesh_paired，专家范围依次为 0–63、64–127、128–191、192–255，
+  使用 TritonExperts。容器内相关单测 306 项通过（full.log）。
+
+### 可复现的输出对照
+
+向 `/v1/completions` 依次发送 P、[Q, P 重复拼接 4 次]、P。
+P 为 `[3973,279,1156,71664,6203,6193,13]`，Q 为 `[42,47,110,300,504]`。
+使用 `temperature=0, max_tokens=4, ignore_eos=true, logprobs=5, return_token_ids=true`。
+按 choice.index 排序，比较生成 ID 和对应的 token_logprobs。
+
+| 输入 | 原生与 AFD 共同生成的 token ID | 最大绝对 logprob 差 |
+| --- | --- | --- |
+| P（含末次重放） | 98558, 100324, 41254, 97160 | 0.030477 |
+| Q | 128222, 143962, 83897, 291 | 0.041316 |
+| P × 4 | 20259, 35961, 96977, 50670 | 0.000383 |
+
+首轮 16/16 一致，再用两个并发客户端重放相同请求，累计 48/48 一致。
+`afd.json`、`repeat1.json`、`repeat2.json` 的 SHA-256 相同。
+四个 F 的 completed_batches 从 19 增至 51。该计数包含服务内部批次。
+样例只覆盖三种输入，尚未逐层比较路由、共享专家、合并结果或完整 logits。
+
+### 初次退出失败记录
+
+向 A 启动进程组发送 TERM 后，F 在 control.py 的 store.check 遇到 DistNetworkError，
+四个接收线程报告失败，torchrun 退出码 1。两个 scheduler 和一个 A Worker 需要额外清理。
+已核实测试显存释放。
+
+### 第二阶段停机回归
+
+正常停机时，先停止新请求，向 `vllm serve` 的主进程发送 SIGTERM。保留 F 与两个
+scheduler，等待它们自行退出。避免同时向全组发信号，尤其不要提前停掉 TCPStore 所在的 A0。
+
+1. F 在完成配对后登记接收端。A0 在最后一步之后，用每个已登记 F 的下一个 step 键发送结束标记。
+2. F 按顺序读完元数据并确认结束。只有明确的结束标记或本地取消才算正常退出，意外断连仍上报失败。
+3. A0 最多等待 5 秒收齐确认，随后各组进入 StepMesh 退出屏障，A 释放 DeepEP。该超时只覆盖控制面确认。
+4. 启动脚本给 vLLM 30 秒处理停机，Worker 默认留 15 秒清理，可用 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` 覆盖。
+
+两轮在 211 使用相同端口运行。首轮四个启动进程均退出 0，但 Worker 超过默认 5 秒，
+触发了额外 TERM。改为 15 秒后，第二轮两个执行器均记录 `all workers exited gracefully`。
+四个 F 各完成 35 批，均为 `stopped` 和 `resources_released=true`。A、torchrun 和两个
+scheduler 退出码均为 0，监听端口和测试显存全部释放。两次结果与修复前的 AFD 输出文件哈希相同。
+启动时两个短超时 HTTP 探针断开，状态接口回包记录 BrokenPipeError，后续状态查询正常。
+
+容器 388 项单测通过，覆盖末批排空、本地取消、控制面异常断连。实机正常停机在请求完成后触发，
+尚未验证运行中强制断连、卡死的 RDMA 请求或带在途请求的停机。后续还需逐层对照、DBO2、XBO3/4 和 CUDA Graph 验证。
 
 ## 第一阶段：复用官方 GLM 与独立 FFN Service
 
 功能分支 `feature/stepmesh-ffn-service` 从 `develop@83936ae` 分出。合入
 [#759](https://github.com/vllm-project/afd-plugin/pull/759) 和
 [#761](https://github.com/vllm-project/afd-plugin/pull/761) 至 `2552e50`，包含前置 #754。
-定向通信依赖独立的 [StepMesh](https://github.com/yekong55/StepMesh/tree/567816d)。
+多卡服务需重新编译 [StepMesh ca9f005](https://github.com/yekong55/StepMesh/tree/ca9f0050b30a21ad370bc69d5a29d0b880aa2392) 或包含该修复的版本。
 早期单层实验和下文的实机记录使用不同版本，不能代替正式服务验收。
 
 ```mermaid
@@ -66,7 +125,7 @@ done
 4. A 端监听本机 29401，模型名 glm4l。对同一四层原生 vLLM 基线输入相同 Token，
    比较 Top-8 ID、配对权重、逐 Token 相对 L2、logprobs 和贪心生成结果。
    覆盖单请求、空闲 F、热点 F、并发和多轮重复，记录版本与误差。
-5. 结束请求后停止本次 A 和 F 服务，核实取消空闲接收能唤醒线程，确认退出后再释放通信资源。
+5. 请求完成后仅向 A 主进程发送 SIGTERM，核实 F 和 scheduler 按上文停机流程退出。
    正在执行的原生阻塞调用须另做超时测试。不要把控制面取消视作能中断所有 RDMA 操作。
 
 ### 第一阶段本地测试记录

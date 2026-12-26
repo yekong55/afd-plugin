@@ -246,6 +246,58 @@ def test_ep2_four_ffn_top8_all_experts_and_hot_peer(peers, metadata, tmp_path):
     assert peers[5].max_received_rows == (256, 1)
 
 
+def test_service_drains_last_step_before_store_owner_exits(peers, metadata):
+    from afd_plugin.connectors.gpu.stepmesh.control import StepMeshEndOfStreamError
+    from tests.unit.fakes.stepmesh import parallel
+
+    owner = peers[0].control_plane
+    receivers = [peer.control_plane for peer in peers[2:]]
+    for receiver in receivers:
+        receiver.register_service()
+    payload = metadata.AFDControlPayload(
+        {0: metadata.AFDDPMetadata(torch.tensor([3, 2]))}, False, False
+    )
+    owner.send_dp_metadata_list(payload)
+
+    def drain(control):
+        if control is owner:
+            control.close()
+            return
+        control.recv_dp_metadata_list()
+        assert control.step == 1
+        with pytest.raises(StepMeshEndOfStreamError):
+            control.recv_dp_metadata_list()
+        assert control.closed.is_set()
+        control.close()
+
+    parallel(drain, [owner, *receivers])
+    assert all(control.store is None for control in [owner, *receivers])
+
+
+def test_store_failure_is_not_a_graceful_stop(peers, monkeypatch):
+    receiver = peers[2].control_plane
+    receiver.register_service()
+
+    class BrokenStore:
+        def check(self, keys):
+            raise ConnectionResetError("peer lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receiver, "store", BrokenStore())
+        with pytest.raises(ConnectionResetError, match="peer lost"):
+            receiver.recv_dp_metadata_list()
+    receiver.close()
+
+
+def test_service_local_cancel_before_attention_close(peers):
+    receiver = peers[2].control_plane
+    receiver.register_service()
+    receiver.close()
+    peers[0].control_plane.close()
+    with pytest.raises(AFDControlPlaneClosedError):
+        receiver.recv_dp_metadata_list()
+
+
 def test_worker_control_delivery_and_cancellation(peers, metadata):
     payload = metadata.AFDControlPayload(
         {0: metadata.AFDDPMetadata(torch.tensor([3, 2]))}, False, False

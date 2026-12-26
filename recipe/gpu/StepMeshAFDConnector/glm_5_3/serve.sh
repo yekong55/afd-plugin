@@ -20,7 +20,7 @@ case "$role" in
     export DMLC_NODE_RANK=0 DMLC_GROUP_SIZE=1 DMLC_INSTANCE_ID=0 DMLC_RANK_OFFSET=0
     export DMLC_PS_ROOT_URI="$RDMA_IP" DMLC_PS_ROOT_PORT=$((port + 1 + i))
     export DMLC_ENABLE_RDMA=ibverbs
-    cmd=(python -c 'import torch, fserver_lib as mesh; mesh.init(); mesh.stop()')
+    cmd=(python3 -c 'import torch, fserver_lib as mesh; mesh.init(); mesh.stop()')
     ;;
   attention|ffn)
     config=$(printf '{"afd":{"role":"%s","connector":"StepMeshAFDConnector","host":"%s","port":%d,"num_attention_ranks":2,"num_ffn_ranks":4,"compute_gate_on_attention":true,"afd_process_group_timeout_s":600,"connector_extra_config":{"capacity_tokens_per_rank":256,"num_lanes":1}}}' "$role" "$RDMA_IP" "$port")
@@ -29,8 +29,11 @@ case "$role" in
       --max-num-batched-tokens 256 --additional-config "$config")
     if [[ "$role" == attention ]]; then
       export CUDA_VISIBLE_DEVICES="$a"
+      # Leave time for both mesh barriers and DeepEP destruction before TERM.
+      export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS="${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS:-15}"
       cmd=(vllm serve "$MODEL_PATH" --data-parallel-size 2 --served-model-name glm4l
-        --host 127.0.0.1 --port 29401 --kv-cache-memory-bytes 536870912
+        --host 127.0.0.1 --port 29401 --shutdown-timeout 30
+        --kv-cache-memory-bytes 536870912
         --gpu-memory-utilization "${A_MEMORY_FRACTION:-0.20}" "${common[@]}")
     else
       export CUDA_VISIBLE_DEVICES="$f"

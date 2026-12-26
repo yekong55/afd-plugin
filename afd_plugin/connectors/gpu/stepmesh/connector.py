@@ -123,8 +123,11 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
         # A process may see every device in its role or only its assigned GPU.
         device = self.vllm_config.device_config.device
         if device.type == "cuda":
-            device = torch.device("cuda", torch.cuda.current_device())
-            self.environment["STEPMESH_GPU"] = str(device.index)
+            gpu = torch.cuda.current_device()
+            device = torch.device("cuda", gpu)
+            self.environment = self.layout.environment(
+                self.afd_config, self.role_rank, gpu
+            )
         if self.vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("StepMesh needs a BF16 model")
         self.layers = tuple(moe_layer_indices or ())

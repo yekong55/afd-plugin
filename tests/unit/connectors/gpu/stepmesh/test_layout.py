@@ -21,7 +21,10 @@ def test_glm_contiguous_experts_share_two_servers_per_attention():
     assert layout.fanout == 128
     ids = []
     for rank in range(4):
-        env = layout.environment(afd, rank)
+        env = layout.environment(afd, rank, gpu=rank)
+        assert int(env["STEPMESH_GPU"]) == rank
+        assert int(env["DMLC_INSTANCE_ID"]) == 0
+        assert int(env["DMLC_RANK_OFFSET"]) == -rank
         assert env["DMLC_NUM_SERVER"] == "2"
         assert int(env["DMLC_NODE_RANK"]) == rank % 2
         assert int(env["DMLC_PS_ROOT_PORT"]) == afd.port + 1 + rank // 2

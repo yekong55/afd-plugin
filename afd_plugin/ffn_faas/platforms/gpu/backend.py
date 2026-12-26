@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from afd_plugin.connectors.base import AFDRoutedExpertsConnector
 from afd_plugin.connectors.gpu.stepmesh.connector import StepMeshAFDConnector
+from afd_plugin.connectors.gpu.stepmesh.control import StepMeshEndOfStreamError
 from afd_plugin.ffn_faas.model_utils import parameter_storage_bytes
 from afd_plugin.ffn_faas.platforms.gpu.environment import GPUFFNEnvironment
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
@@ -233,6 +234,12 @@ class DeepEPM2NFFNBackend(_GPUFFNBackend):
 class StepMeshFFNBackend(_GPUFFNBackend):
     """Only the A ranks dispatch with DeepEP. F serves directed StepMesh frames."""
 
+    def execute_step(self) -> bool:
+        try:
+            return super().execute_step()
+        except StepMeshEndOfStreamError:
+            return False
+
     def validate_connector(self, connector: AFDRoutedExpertsConnector) -> None:
         if not isinstance(connector, StepMeshAFDConnector) or not connector.is_ffn:
             raise TypeError("gpu-stepmesh needs an FFN StepMeshAFDConnector")
@@ -250,6 +257,7 @@ class StepMeshFFNBackend(_GPUFFNBackend):
         assert isinstance(connector, StepMeshAFDConnector)
         if not connector.is_initialized:
             raise RuntimeError("StepMesh handshake incomplete")
+        connector.control_plane.register_service()
         return {
             "stepmesh_paired": True,
             "attention_rank": connector.role_rank // connector.layout.peers,

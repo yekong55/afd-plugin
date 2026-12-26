@@ -115,7 +115,7 @@ class Layout:
             raise ValueError("invalid Attention rank or server slot")
         return owner * self.fanout + slot
 
-    def environment(self, afd: AFDConfig, rank: int) -> dict[str, str]:
+    def environment(self, afd: AFDConfig, rank: int, gpu: int = 0) -> dict[str, str]:
         if afd.is_attention_server:
             self.expert(rank, 0)
             owner, slot = rank, 0
@@ -131,9 +131,10 @@ class Layout:
             "DMLC_NODE_RANK": str(slot),
             "DMLC_GROUP_SIZE": "1",
             "DMLC_INSTANCE_ID": "0",
-            "DMLC_RANK_OFFSET": "0",
+            # StartPS adds the visible CUDA ordinal to the logical server slot.
+            "DMLC_RANK_OFFSET": str(-gpu),
             "DMLC_PS_ROOT_URI": afd.host,
             "DMLC_PS_ROOT_PORT": str(afd.port + 1 + owner),
             "DMLC_ENABLE_RDMA": "ibverbs",
-            "STEPMESH_GPU": "0",
+            "STEPMESH_GPU": str(gpu),
         }

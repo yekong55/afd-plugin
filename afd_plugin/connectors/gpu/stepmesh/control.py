@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from afd_plugin.connectors.metadata import AFDControlPayload
 
 POLL_SECONDS = 0.01
+_END = b"stepmesh/end/v1"
+
+
+class StepMeshEndOfStreamError(AFDControlPlaneClosedError):
+    """Attention finished sending steps to the standalone FFN service."""
 
 
 class ControlPlane(AFDControlPlane):
@@ -29,6 +34,7 @@ class ControlPlane(AFDControlPlane):
         self.store: Store | None = None
         self.closed = Event()
         self.step = 0
+        self._service = False
 
     def connect(
         self,
@@ -96,6 +102,13 @@ class ControlPlane(AFDControlPlane):
             store.set(f"step/{f}/{self.step}", data)
         self.step += 1
 
+    def register_service(self) -> None:
+        """Only standalone receivers need a remote end-of-stream notification."""
+        if not self.afd.is_ffn_server:
+            raise RuntimeError("only FFN can register a receiver")
+        self._require_store().set(f"service/{self.rank}", b"ready")
+        self._service = True
+
     def recv_dp_metadata_list(self) -> AFDControlPayload:
         from afd_plugin.connectors.metadata import decode_control_payload
 
@@ -106,7 +119,13 @@ class ControlPlane(AFDControlPlane):
         while not store.check([key]):
             if self.closed.wait(POLL_SECONDS):
                 raise AFDControlPlaneClosedError("StepMesh control plane closed")
-        payload = decode_control_payload(store.get(key))
+        data = store.get(key)
+        if data == _END:
+            self.closed.set()
+            self.store = None
+            store.set(f"drained/{self.rank}", b"done")
+            raise StepMeshEndOfStreamError("Attention drained the StepMesh stream")
+        payload = decode_control_payload(data)
         store.delete_key(key)
         self.step += 1
         self.update_state_from_dp_metadata(payload)
@@ -114,4 +133,20 @@ class ControlPlane(AFDControlPlane):
 
     def close(self) -> None:
         self.closed.set()
+        store = self.store
+        if store is None:
+            return
+        if self.afd.is_attention_server and self.rank == 0:
+            # A0 owns TCPStore for *both* mesh groups. A local mesh barrier
+            # alone cannot ensure the other group's F ranks saw the last step.
+            keys = []
+            for f in range(self.afd.num_ffn_ranks):
+                if store.check([f"service/{f}"]):
+                    store.set(f"step/{f}/{self.step}", _END)
+                    keys.append(f"drained/{f}")
+            if keys:
+                store.wait(keys, timedelta(seconds=5))
+        elif self._service:
+            # Local cancellation can race the final step. It also ends polling.
+            store.set(f"drained/{self.rank}", b"done")
         self.store = None
