@@ -208,6 +208,20 @@ def validate_gpu_model_runner_v2_config(
         # Accept the native architecture and its role-local AFD alias.
         architectures = vllm_config.model_config.hf_config.architectures
         supported = ATTENTION_ROUTING_MODEL_ARCHITECTURES
+        if afd_config.connector == STEPMESH_CONNECTOR:
+            glm = ("GlmMoeDsaForCausalLM", "GlmMoeDsaRoutedExperts")
+            supported += glm
+            if any(a.removeprefix("AFD") in glm for a in architectures):
+                model = vllm_config.model_config
+                if model.quantization is not None:
+                    raise RuntimeError(
+                        "GLM StepMesh requires a decoded BF16 checkpoint"
+                    )
+                experts = model.hf_text_config.n_routed_experts
+                if experts <= 0 or experts % afd_config.num_ffn_ranks:
+                    raise RuntimeError(
+                        "GLM StepMesh requires equal experts per FFN rank"
+                    )
         if not any(
             architecture.removeprefix("AFD") in supported
             for architecture in architectures

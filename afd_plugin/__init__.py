@@ -124,6 +124,9 @@ _DEEPSEEK_MODEL_REGISTRATIONS = {
         "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
         "AFDDSparkDeepseekV4ForCausalLM"
     ),
+    "GlmMoeDsaRoutedExperts": (
+        "afd_plugin.model_executor.models.deepseek_v2:AFDGlmMoeDsaRoutedExperts"
+    ),
     "GlmMoeDsaForCausalLM": (
         "afd_plugin.model_executor.models.deepseek_v2:AFDGlmMoeDsaForCausalLM"
     ),

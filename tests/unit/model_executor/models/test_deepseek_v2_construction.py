@@ -883,6 +883,34 @@ def _deepseek_v2_routed_vllm_config(
     return vllm_config, hf_config
 
 
+@pytest.mark.parametrize("count", [4, 256])
+def test_glm_stepmesh_ffn_loads_its_global_expert_and_native_gate(
+    monkeypatch, cuda_construction_env, count
+):
+    config, hf = _deepseek_v2_routed_vllm_config(layer_count=4, first_k_dense_replace=3)
+    hf.n_routed_experts = count
+    config.additional_config["afd"].update(
+        connector="StepMeshAFDConnector", num_attention_ranks=2, num_ffn_ranks=4
+    )
+    config.parallel_config.data_parallel_rank = 2
+    config.parallel_config.data_parallel_size = 4
+    monkeypatch.setattr(
+        adapter.native, "DeepseekV2MoE", _make_fake_deepseek_moe_cls([], [])
+    )
+    model = adapter.AFDGlmMoeDsaRoutedExperts(vllm_config=config)
+    assert model.get_experts_layer_indices() == (3,)
+    skip = model.is_unused_checkpoint_weight
+    assert not skip("model.layers.3.mlp.gate.weight")
+    kept = [
+        i
+        for i in range(count)
+        if not skip(f"model.layers.3.mlp.experts.{i}.gate_proj.weight")
+    ]
+    assert kept == list(range(count // 2, 3 * count // 4))
+    assert skip("model.layers.3.mlp.shared_experts.down_proj.weight")
+    assert skip("model.layers.2.mlp.gate_proj.weight")
+
+
 def test_routed_experts_shell_builds_only_moe_blocks_without_shared_experts(
     monkeypatch,
     cuda_construction_env,

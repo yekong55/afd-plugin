@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 _ROUTED_EXPERTS_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV2ForCausalLM": "AFDDeepseekV2RoutedExperts",
+    "GlmMoeDsaForCausalLM": "AFDGlmMoeDsaRoutedExperts",
     "Gemma4ForCausalLM": "AFDGemma4RoutedExperts",
     "Qwen3MoeForCausalLM": "AFDQwen3MoeRoutedExperts",
 }
@@ -52,7 +53,7 @@ def reject_unsupported_features(
 
 
 def connector_requires_attention_topk_routing(afd_config: AFDConfig) -> bool:
-    """Whether the connector (DeepEP M2N or StepMesh) needs Attention to send the top-k routes."""
+    """Whether the connector needs Attention to send the top-k routes."""
     return afd_config.connector in ROUTED_EXPERTS_CONNECTORS
 
 

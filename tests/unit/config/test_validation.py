@@ -142,6 +142,42 @@ def mrv2_config(monkeypatch):
     return config
 
 
+@pytest.mark.parametrize(
+    "role,architecture,quantization,experts,error",
+    [
+        ("attention", "GlmMoeDsaForCausalLM", None, 256, None),
+        ("attention", "AFDGlmMoeDsaForCausalLM", None, 256, None),
+        ("ffn", "AFDGlmMoeDsaRoutedExperts", None, 256, None),
+        ("ffn", "GlmMoeDsaForCausalLM", "fp8", 256, "decoded BF16"),
+        ("attention", "GlmMoeDsaForCausalLM", None, 255, "equal experts"),
+    ],
+)
+@pytest.mark.parametrize("attention,ffn", [(16, 256), (2, 4)])
+def test_stepmesh_glm_workers(
+    mrv2_config, role, architecture, quantization, experts, error, attention, ffn
+):
+    mrv2_config.additional_config["afd"].update(
+        role=role,
+        connector="StepMeshAFDConnector",
+        compute_gate_on_attention=True,
+        num_attention_ranks=attention,
+        num_ffn_ranks=ffn,
+    )
+    parallel = mrv2_config.parallel_config
+    parallel.data_parallel_size = attention if role == "attention" else ffn
+    parallel.enable_dbo = parallel.use_ubatching = False
+    model = mrv2_config.model_config
+    model.enforce_eager = True
+    model.hf_config.architectures = [architecture]
+    model.hf_text_config = model.hf_config
+    model.hf_text_config.n_routed_experts = experts
+    model.quantization = quantization
+    with pytest.raises(RuntimeError, match=error) if error else nullcontext():
+        validate_gpu_model_runner_v2_config(
+            mrv2_config, expected_role=role, device_type="cuda"
+        )
+
+
 @pytest.mark.parametrize("role,size", [("attention", 2), ("ffn", 4)])
 def test_stepmesh_eager_routed_workers(mrv2_config, role, size):
     mrv2_config.additional_config["afd"].update(
