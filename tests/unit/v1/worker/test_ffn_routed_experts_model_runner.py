@@ -208,6 +208,20 @@ def test_forward_sends_each_stage_after_its_experts_only_in_a_handoff_capture(
     assert connector.events == expected
 
 
+def test_preposted_replies_do_not_wait_for_the_next_stage():
+    """A posted receive must get its reply before F blocks on the next stage."""
+    connector = FakeRoutedConnector()
+    connector.immediate_expert_replies = True
+    runner = _runner(connector)
+    runner._ffn_forward(dp_metadata_list={2: _dp(2), 0: _dp(3), 1: _dp(4)})
+    expected = []
+    for layer in MOE_LAYERS:
+        for stage in range(3):
+            expected.extend(_recv_and_run(stage, layer))
+            expected.extend(_send(stage))
+    assert connector.events == [*expected, ("sync",)]
+
+
 def test_forward_skips_control_update_inside_capture():
     runner = _runner()
 

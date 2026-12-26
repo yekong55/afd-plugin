@@ -331,6 +331,10 @@ class AFDRoutedExpertsConnector(AFDConnectorBase):
     for these connectors.
     """
 
+    # True only when an FFN reply can be posted before the next microbatch
+    # arrives, without blocking on an Attention-side combine.
+    immediate_expert_replies = False
+
     # Extends AFDConnectorBase.init_afd_connector with optional keywords only,
     # so calls through the base contract stay valid.
     @abstractmethod

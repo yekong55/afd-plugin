@@ -47,7 +47,7 @@ from afd_plugin.connectors import (
     AFDTransferMetadata,
 )
 from afd_plugin.forward_context import get_afd_metadata_from_forward_context
-from afd_plugin.v1.worker.dbo import maybe_apply_dbo_yield
+from afd_plugin.v1.worker.dbo import maybe_apply_dbo_yield, reserve_shared_expert_slots
 
 UNROUTED_EXPERT_ID = -1
 
@@ -266,19 +266,22 @@ class AFDRemoteRoutedExperts(RoutedExperts):
 
 class AFDRoutedExpertsMoERunner(MoERunner):
     """vLLM's MoE runner for a connector whose routed experts send the routes
-    (DeepEP M2N); see ``AFDRemoteMoEMethod``.
+    (DeepEP M2N or StepMesh). See ``AFDRemoteMoEMethod``.
 
     ``apply`` stores the shared experts' output and yields to the other
     microbatch before the runner reads it, so each microbatch needs its own
     output slot. vLLM picks the slot per microbatch only when its runner gets
-    ``enable_dbo``, but AFD also runs two microbatches with ``--ubatch-size 2``
-    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM 0.34 reads the
-    runner's ``enable_dbo`` only to pick that slot.
+    ``enable_dbo``. Enable per-stage indexing for both DBO and explicit
+    ``--ubatch-size``, extending the two native slots for XBO.
     """
 
     def __init__(self, *args: Any, enable_dbo: bool = False, **kwargs: Any) -> None:
-        use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
-        super().__init__(*args, enable_dbo=enable_dbo or use_ubatching, **kwargs)
+        parallel = get_current_vllm_config().parallel_config
+        super().__init__(
+            *args, enable_dbo=enable_dbo or parallel.use_ubatching, **kwargs
+        )
+        if parallel.use_ubatching and parallel.num_ubatches > 2:
+            reserve_shared_expert_slots(self._shared_experts, parallel.num_ubatches)
 
 
 class AFDRemoteMoERunner(MoERunner):
