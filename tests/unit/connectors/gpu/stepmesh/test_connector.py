@@ -397,3 +397,30 @@ def test_ep2_swiglu_matches_dense_reference(peers, stages, check_tokens):
         check_tokens=check_tokens,
     )
     assert parallel(run, peers) == [0.0] * 6
+
+
+@pytest.mark.parametrize(
+    "peers", [(2, (3,), 4, 4, 2), (2, (3,), 4, 256, 8)], indirect=True
+)
+def test_service_reports_actual_paired_experts_and_cancels_control_receive(peers):
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from afd_plugin.config import STEPMESH_CONNECTOR
+    from afd_plugin.ffn_faas.platforms.gpu.backend import StepMeshFFNBackend
+    from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
+
+    for rank, peer in enumerate(peers[2:]):
+        settings = GPUFFNConfig(
+            model="glm", ffn_ranks=4, rank=rank, connector=STEPMESH_CONNECTOR, dbo=True
+        )
+        backend = StepMeshFFNBackend(settings, Namespace())
+        backend.validate_connector(peer)
+        status = backend.connection_status(peer)
+        assert status["stepmesh_paired"] and status["payload_format"] == "bf16"
+        assert status["attention_rank"] == rank // 2
+        assert status["experts_per_ffn"] == peer.layout.experts // 4
+        backend.runner = SimpleNamespace(connector=peer)
+        backend.cancel_receive()
+        with pytest.raises(AFDControlPlaneClosedError):
+            peer.control_plane.recv_dp_metadata_list()
