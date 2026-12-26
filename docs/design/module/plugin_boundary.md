@@ -3,6 +3,7 @@ title: Plugin boundary
 kind: module
 status: normative
 owners:
+  - "@yekong55"
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
 primary_code_paths:

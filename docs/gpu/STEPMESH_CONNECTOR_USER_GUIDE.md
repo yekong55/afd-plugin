@@ -3,9 +3,12 @@
 This experimental eager connector uses the normal DeepEP 1.2.1 buffer API on
 Attention workers and the directed `fserver_lib.push_pull(server_rank=...)`
 extension on both roles. Build the modified StepMesh repository separately.
-The plugin loads both native dependencies lazily. Use the regular AFD GPU
-workers with a model that provides Attention-side top-k routing and the
-routed-experts FFN shell. See [validation limits](../support.md#validation-limits).
+The plugin loads both native dependencies lazily. For CUDA GLM-5.x use
+`vllm serve` for Attention and the standalone `gpu-stepmesh` backend for FFN.
+Start one StepMesh scheduler per A before pairing the services.
+See the [2A4F launch example](../../recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh)
+and [validation limits](../support.md#validation-limits). Pass a role followed by
+`--dry-run` to inspect the launch without allocating GPUs.
 
 See the [Chinese development record and six-GPU validation checklist](STEPMESH_GLM53_DEVELOPMENT.md).
 
@@ -36,10 +39,11 @@ with the RDMA address of Attention rank zero.
 
 - Use static expert parallelism, TP1, BF16 activations and token-major BF16
   experts. Use `--enforce-eager` on both roles. Disable async DP and CUDA
-  Graphs. Each process uses logical device 0. Assign
-  physical GPUs separately, with one process per GPU. DP sizes match the
-  respective role counts. The existing GPU FFN service adapter for DeepEP M2N
-  is outside this connector's launch path.
+  Graphs. Each process uses the current CUDA device selected by its launcher.
+  The F-only torchrun world must match the FFN DP size. Use
+  `torchrun --nproc-per-node=4 -m afd_plugin.ffn_faas serve "$MODEL_PATH" --backend gpu-stepmesh`
+  with the remaining options in the example. The service binds one management
+  endpoint per local rank. A ready F rank reports `stepmesh_paired` in `/status`.
 - With A Attention ranks, F physical FFN ranks and E routed experts, F
   must be divisible by A and E by F. Each A proxies E/A consecutive experts
   through F/A servers. Each F holds E/F consecutive experts. The model

@@ -3,6 +3,7 @@ title: Model integration
 kind: module
 status: draft
 owners:
+  - "@yekong55"
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
 primary_code_paths:
@@ -319,13 +320,14 @@ allocated on the FFN. The FFN runs on the standalone FFN service only: the
 executor, since a torchrun Worker also runs under `external_launcher`; only
 the service tells the preflight it is the service (`ffn_service=True`).
 
-The wrapper requires `DeepEPM2NAFDConnector` with
+The wrapper accepts `DeepEPM2NAFDConnector` or experimental `StepMeshAFDConnector` with
 `compute_gate_on_attention=true` and rejects Attention TP > 1 (the native
 layer would all-reduce the connector's complete rows TP times), PP and
 sequence-parallel MoE. The GPU worker preflight
 (`validate_gpu_model_runner_v2_config`) rejects P2P, Attention TP > 1 and the
 FFN Worker before distributed init, so both roles fail together; the models
-repeat these checks at construction. MTP runs natively on the Attention ranks with the
+repeat these checks at construction. StepMesh additionally requires decoded BF16, contiguous expert ownership and eager execution.
+StepMesh excludes MTP. On DeepEP M2N, MTP runs on the Attention ranks with the
 native draft model and its local experts. Under DBO,
 [`gpu_deepseek_v32_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v32_dbo.py)
 gives each micro-batch its own DSA top-k buffer and index groups (the

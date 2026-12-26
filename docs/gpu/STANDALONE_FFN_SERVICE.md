@@ -1,5 +1,9 @@
 # Standalone GPU FFN service
 
+For the experimental BF16 `gpu-stepmesh` service, see the
+[StepMesh guide](STEPMESH_CONNECTOR_USER_GUIDE.md). The M2N options below
+apply to `gpu-deepep-m2n`.
+
 Run a registered CUDA routed-experts model in independent F-only processes
 with `torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`. The
 service loads the FFN model (see [Models](#models)), reuses vLLM's native

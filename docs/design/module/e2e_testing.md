@@ -3,6 +3,7 @@ title: E2E testing
 kind: module
 status: normative
 owners:
+  - "@yekong55"
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
   - "@ronenkat"

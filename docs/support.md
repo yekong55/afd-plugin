@@ -67,6 +67,9 @@ for exact stack pins):
   Native microbatch tests cover DBO and three- and four-stage XBO, shared
   output isolation and single-stage fallback. Full ModelRunnerV2 serving
   and CUDA Graph replay remain unverified.
+  CUDA GLM-5.x uses the experimental `gpu-stepmesh` standalone FFN service
+  with decoded BF16, TP1, static EP and eager mode. No MTP or microbatched
+  prefill. Service launch and real kernel accuracy still need GPU validation.
 
 - GPU accuracy evidence covers selected first-300 GSM8K comparisons, not
   full-dataset accuracy, numerical equivalence, or performance improvement.

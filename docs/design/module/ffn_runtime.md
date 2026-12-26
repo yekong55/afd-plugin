@@ -3,6 +3,7 @@ title: FFN runtime
 kind: module
 status: draft
 owners:
+  - "@yekong55"
   - "@hsliuustc0106"
   - "@jiangkuaixue123"
 primary_code_paths:
@@ -168,6 +169,12 @@ native work retains all owners until whole-pair process isolation. A host
 `/stop` request cannot cancel an outstanding CAM DR.
 See the [standalone service guide](../../npu/STANDALONE_FFN_SERVICE.md) for
 supported configuration, launch and shutdown behavior.
+
+The experimental `gpu-stepmesh` adapter shares the standalone GPU lifecycle
+and the routed runner. It checks F rank ownership, static expert placement
+and lane capacity before pairing. Its status reports the proxy Attention rank
+and local expert count. Cancellation uses the StepMesh control event.
+See the [StepMesh guide](../../gpu/STEPMESH_CONNECTOR_USER_GUIDE.md).
 
 CUDA routed-experts models over `DeepEPM2NAFDConnector` have a GPU standalone
 F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:

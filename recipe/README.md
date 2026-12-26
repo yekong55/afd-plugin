@@ -7,6 +7,7 @@ Both GPU and Ascend target vLLM 0.34.0. See the
 for A3 validation.
 
 See the [StepMesh connector setup](../docs/gpu/STEPMESH_CONNECTOR_USER_GUIDE.md)
+and [GLM 2A4F dry run](gpu/StepMeshAFDConnector/glm_5_3/serve.sh)
 for the experimental two-A, four-F configuration. No model recipe has been
 qualified for this connector.
 
