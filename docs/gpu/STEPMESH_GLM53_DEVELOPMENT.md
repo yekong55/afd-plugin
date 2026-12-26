@@ -71,9 +71,101 @@ H20，vLLM 0.34。A 使用 1、6，F 使用 2–5，原生基线在 7。
 所有 mixed 分叉都发生在 P 的第三个生成位置，原生 dboref 对 41254 和 78995 给出相同最高分，
 候选选择 78995。只把原生 max-num-seqs 调到 16 后也有 21/49 条分叉，单阶段 AFD 上限 16 时
 为 0/49 条分叉。该结果证明原生调度也会改变并列附近的选词，但未定位全部数值差异。
-严格逐序列验收仍未通过，不应使用 control 代替 mixed。后续需要固定相同前缀和批次布局，
-比较两种候选的完整 logits 及每个微批的路由、共享和聚合结果。
+严格逐序列验收仍未通过，不应使用 control 代替 mixed。后续固定批次对照见下节。
 本轮没有验证 CUDA Graph、性能收益或所有专家覆盖。容器相关单测 405 项通过。
+
+### 固定输入逐微批对照（211，2026-12-26）
+
+沿用 2A4F 和第 7 卡原生基线。四层模型含三层 Dense 和一层 MoE。
+两个 DP 各按相同顺序输入 12 条七 token 提示，最后一位从 13 到 24。
+每步先保存原始 154880 维 logits，再强制采样前缀 98558、100324、41254。
+step 0 是整批 prefill，step 1–3 是 decode。各 DP 的解码按 12、6+6、4+4+4 或 3+3+3+3 分组。
+因此每种模式检查 240 个位置、1920 条专家路由、96 行 logits（含 72 行 decode）。
+两个 DP 重复使用同一批输入，数值完全相同的副本不能用来检测互换。
+
+[逐微批明细](stepmesh_glm53_fixed.csv)按 step、stage、DP 列出 68 条记录。
+各列为相对原生整批的最大逐行相对 L2，单位 ppm，取整。专家按 ID 对齐后逐向量计算。
+下表是所有步骤的峰值。翻转数只统计 decode，prefill 无翻转。
+
+| 模式 | L0 Attention | Top-8 权重 | 未加权专家 | Routed/Combine | 完整 logits | argmax 翻转 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| e | 0 | 0 | 0 | 0.3870% | 0.3333% | 0/72 |
+| b2 | 0.0338% | 0.0201% | 0.8047% | 0.4656% | 0.4560% | 4/72 |
+| b3 | 0.0338% | 0.0201% | 0.8047% | 0.4696% | 0.4669% | 4/72 |
+| b4 | 0.0338% | 0.0201% | 0.8047% | 0.4696% | 0.4669% | 4/72 |
+
+1. 各模式 Top-8 专家集合一致。逐专家校验 Dispatch 的输入及权重、A→F 和 F→A 的有效行、
+   分区累加和 DeepEP Combine 重算，均逐元素相等。这里重算使用实际 F 输出。
+2. 用原生第 0 层的相同输入分别按 6、4、3 行重跑各投影。前两个投影与整批一致，
+   单独改变 o_proj 批量即可逐元素复现每个微批的 L0 Attention 输出。
+   这定位了首个差异，后续各层还可能引入独立舍入误差。
+3. 原生 GEMM2 用单位权重旁路重跑以取得未加权结果，原始 logits 与关闭旁路完全一致。
+   把 b2 的 L3 MLP 输入和残差送回原生模型，核对 b2/b3/b4 同位置输入，
+   未加权专家与共享输出均逐元素相等。b3/b4 路由权重最大相对 L2 约 1.82e-7。
+   此时 routed 和 logits 仍分别相差最多 0.3763% 和 0.2327%（decode）。
+4. 整批 Eager 首差在 routed。原生按专家加权后落 BF16 再求和，F 返回未加权 BF16，
+   A 以 FP32 加权并按 owner 累加，转 BF16 后再跨 owner 合并。
+   Eager 的单次 FP32 加权求和与实际分区聚合相差最多 0.2986%。各误差不可简单相加。
+5. 三种微批模式都在 step 2 的行 0、8（从 0 起）翻转，每行在两个 DP 各一次。
+   行 0 的 41254/78995 从 6.78125/6.78125 变成 6.75/6.78125。
+   行 8 的 41254/66873 从 6.65625/6.65625 变成 6.65625/6.6875。
+   同输入原生 MoE 回放仍保留行 8 的翻转，行 0 恢复并列，另有行 6、9 变化。
+   上游批量和下游聚合都会影响临界选词。严格 argmax 一致性未通过。
+
+### 固定批次复现
+
+仅限隔离测试进程。采集会阻塞等待完整批次、复制张量到 CPU 并改写采样输入，
+不能用于性能测量。沿用下文的容器、权重、RDMA 和插件环境。每轮使用新目录，
+服务及客户端必须看到同一路径。先检查 nvidia-smi 和端口。以下在仓库根目录执行。
+
+```bash
+umask 077
+root=$(mktemp -d "$PWD/fixed-XXXXXX")
+export PYTHONPATH="$PWD:$root:${PYTHONPATH:-}"
+mkdir "$root/glmfixed-1.dist-info"
+printf 'Name: glmfixed\nVersion: 1\n' > "$root/glmfixed-1.dist-info/METADATA"
+printf '[vllm.general_plugins]\nglmfixed = tests.gpu.stepmesh_serve_fixed:register\n' > "$root/glmfixed-1.dist-info/entry_points.txt"
+sed 's/--max-num-seqs "$max_seqs"/--max-num-seqs 16/;s/-m afd_plugin.ffn_faas serve/-m tests.gpu.stepmesh_serve_fixed serve/;s/--port 29401/--port 29401 --no-enable-prefix-caching/' \
+  recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh > "$root/serve.sh"
+```
+
+每轮设置 `export GLM_FIXED_TRACE="$root/$d"` 并创建该目录。服务 ready 后在同环境的另一终端运行
+`python3 -m tests.gpu.stepmesh_serve_client "$GLM_FIXED_TRACE"`，按表追加参数。
+一轮结束后关闭本轮服务，再开始下一轮。每轮清除上一轮的 GLM_NO_SHADOW、GLM_REPLAY_FROM。
+
+| d | 服务设置 | 客户端附加参数 |
+| --- | --- | --- |
+| n | 原生，GLM_NO_SHADOW=1 | --native |
+| nr | 原生，启用单位权重旁路 | --native |
+| chunks | 原生，九组小批次，包括小批次 prefill，仅作辅助对照 | --native --chunks |
+| e、b2、b3、b4 | 分别 export AFD_STAGES=1、2、3、4 | 无 |
+| same | 原生，export GLM_REPLAY_FROM="$root/b2" | --native |
+
+```bash
+# 原生轮次
+CUDA_VISIBLE_DEVICES=7 VLLM_PLUGINS=glmfixed vllm serve "$MODEL_PATH" \
+  --served-model-name glm4l --dtype bfloat16 --enforce-eager --max-model-len 256 \
+  --max-num-seqs 16 --max-num-batched-tokens 256 --no-enable-prefix-caching \
+  --kv-cache-memory-bytes 536870912 --host 127.0.0.1 --port 29400
+
+# AFD 轮次，在四个终端依次启动，使用相同的环境变量
+export A_GPUS=1,6 F_GPUS=2,3,4,5
+bash "$root/serve.sh" scheduler0
+bash "$root/serve.sh" scheduler1
+VLLM_PLUGINS=afd bash "$root/serve.sh" ffn
+VLLM_PLUGINS=afd,glmfixed bash "$root/serve.sh" attention
+
+# 全部采集完毕后离线分析
+for s in 1 2 3 4; do
+  d=b$s
+  if [ "$s" = 1 ]; then d=e; fi
+  python3 -m tests.gpu.stepmesh_serve_audit "$root" "$d" "$s" > "$root/$d/audit.json"
+done
+```
+
+审计器对布局、传输和重算不一致抛错。数值字段依次为最大逐行相对 L2、最大绝对差和不同元素数。
+routes 与 argmax 是计数，需另行判断，退出码 0 不代表逐 token 一致。same 目录存在时自动检查回放。
+原始张量留在 211 的 phase2-XoGiOZ/fixed 下，含回放的报告为 b2、b3、b4 下的 replay.json。
 
 ## 第二阶段实测（2026-12-26）
 
