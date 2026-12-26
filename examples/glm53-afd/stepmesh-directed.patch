@@ -1,0 +1,128 @@
+diff --git a/fserver/csrc/public.hpp b/fserver/csrc/public.hpp
+index 7299ef9..45d9540 100644
+--- a/fserver/csrc/public.hpp
++++ b/fserver/csrc/public.hpp
+@@ -121,8 +121,18 @@ int push_pull(std::vector<torch::Tensor>& push_tensors,
+               std::vector<uint64_t>& push_keys,
+               std::vector<torch::Tensor>& pull_tensors,
+               std::vector<uint64_t>& pull_keys,
+-              bool need_event = true) {
+-
++              bool need_event = true, bool sharded = false) {
++
++  if (sharded) {
++    TORCH_CHECK(fworker_ && num_worker_ == 1, "sharded mode needs a single worker");
++    TORCH_CHECK(!push_tensors.empty() && push_tensors.size() == pull_tensors.size(),
++                "expected one push and pull per server");
++    for (size_t i = 0; i < push_tensors.size(); ++i) {
++      TORCH_CHECK(push_tensors[i].is_contiguous() && pull_tensors[i].is_contiguous()
++                  && push_tensors[i].numel() && pull_tensors[i].numel(),
++                  "use nonempty, contiguous frames including for zero-token experts");
++    }
++  }
+   PS_CHECK_EQ(push_tensors.size(), push_keys.size());
+   PS_CHECK_EQ(pull_tensors.size(), pull_keys.size());
+ 
+@@ -138,7 +148,7 @@ int push_pull(std::vector<torch::Tensor>& push_tensors,
+         static_cast<uint64_t>(pull_keys[i]), std::move(pull_tensors[i].detach())
+     };
+   }
+-  return fworker_->ZBatchPushPull(push_batch, pull_batch, need_event);
++  return fworker_->ZBatchPushPull(push_batch, pull_batch, need_event, sharded);
+ }
+ 
+ void wait(int handler, uint64_t timeout_ms = 1000) {
+@@ -251,6 +261,7 @@ void pybind_public(py::module &m){
+     py::arg("pull_tensors"),
+     py::arg("pull_keys"),
+     py::arg("need_event") = true,
++    py::arg("sharded") = false,
+     py::call_guard<py::none>());
+   m.def("wait", &wait, 
+     py::arg("handler"),
+diff --git a/include/ps/af_tensor_app.h b/include/ps/af_tensor_app.h
+index 2f71765..ac23c87 100644
+--- a/include/ps/af_tensor_app.h
++++ b/include/ps/af_tensor_app.h
+@@ -43,6 +43,7 @@ typedef std::vector<KeyTensor> KeyTensorBatch;
+ 
+ /** \brief AF request */
+ struct AFTensorRequest {
++  bool sharded = false;
+   KeyTensorBatch push;
+   KeyTensorBatch pull;
+   std::vector<int> push_timestamps;
+@@ -94,7 +95,7 @@ class AFTensorWorker {
+    * @return An integer indicating the result of the operation.
+    */
+   int ZBatchPushPull(KeyTensorBatch& push_tensors, KeyTensorBatch& pull_tensors,
+-                     bool need_event = true) {
++                     bool need_event = true, bool sharded = false) {
+     Backend::Get()->SetDevice(gpu_);
+     auto server_ranges =
+         Postoffice::GetWorker(instance_id_)->GetServerKeyRanges();
+@@ -103,10 +104,19 @@ class AFTensorWorker {
+ 
+     // std::unique_lock<std::mutex> lock(mu_);
+     auto req = AFTensorRequest();
++    req.sharded = sharded;
++    if (sharded) {
++      // One input and one reply per server, with the same ordinal.
++      PS_CHECK_EQ(push_tensors.size(), static_cast<size_t>(server_count));
++      PS_CHECK_EQ(pull_tensors.size(), static_cast<size_t>(server_count));
++    }
+     std::vector<int> timestamps;
+     bool first = true;
+     int start_ts = 0;
+-    for (size_t i = 0; i < push_tensors.size(); i++) {
++    // AllocTimestamp() waits for kServerGroup. Use ONE push timestamp
++    // for all shards: each server contributes exactly one ACK.
++    const size_t num_push_ts = sharded ? 1 : push_tensors.size();
++    for (size_t i = 0; i < num_push_ts; i++) {
+       int ts = kv_.AllocTimestamp();
+       if (i == 0) {
+         first = false;
+@@ -225,8 +235,20 @@ class AFTensorWorker {
+         req.event->Release();
+         req.event = nullptr;
+       }
+-      ZBatchPushPull_(req.push, req.push_timestamps, req.pull,
+-                      req.pull_timestamps);
++      if (req.sharded) {
++        for (size_t i = 0; i < req.push.size(); ++i) {
++          SArray<Key> key(1);
++          *key.data() = req.push[i].key;
++          ZPush_(req.push_timestamps[0], key, req.push[i].val,
++                 AF_FLAG_BATCH_START, static_cast<int>(i));
++        }
++        // ZPull_ already selects pull_tensors[server] for a batch of one.
++        SArray<Key> unused(1);
++        ZPull_(req.pull_timestamps[0], unused, req.pull, 0, AF_FLAG_BATCH_END);
++      } else {
++        ZBatchPushPull_(req.push, req.push_timestamps, req.pull,
++                        req.pull_timestamps);
++      }
+       PS_VLOG(4) << "pushpull_queue_ Loop done " << req.push_timestamps[0]
+                  << " " << req.pull_timestamps[0];
+     }
+@@ -234,7 +256,7 @@ class AFTensorWorker {
+   }
+ 
+   void ZPush_(int ts, const SArray<Key>& keys, const at::Tensor& tensor,
+-              int cmd = 0) {
++              int cmd = 0, int destination = -1) {
+     SArray<char> val;
+     val.reset(reinterpret_cast<char*>(tensor.data_ptr()),
+               tensor.numel() * tensor.itemsize(), [tensor](void*) {});
+@@ -262,6 +284,11 @@ class AFTensorWorker {
+     auto server_ranges =
+         Postoffice::GetWorker(instance_id_)->GetServerKeyRanges();
+     int server_count = server_ranges.size();
++    if (destination >= 0) {
++      PS_CHECK_LT(destination, server_count);
++      kv_.SendMsg(msg, destination);
++      return;
++    }
+     // broadcast
+     for (int i = 0; i < server_count; i++) {
+       kv_.SendMsg(msg, i);
