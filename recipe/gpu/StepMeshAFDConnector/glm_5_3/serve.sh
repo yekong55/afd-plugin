@@ -10,6 +10,21 @@ export STEPMESH_BIND_CPU_CORE=0 STEPMESH_SPLIT_QP_LAG=0
 port=${AFD_PORT:-29180}
 a=${A_GPUS:-0,1}
 f=${F_GPUS:-2,3,4,5}
+stages=${AFD_STAGES:-1}
+micro=()
+max_seqs=2
+case "$stages" in
+  1) ;;
+  2) micro=(--enable-dbo) ;;
+  3|4) micro=(--ubatch-size "$stages") ;;
+  *) echo 'AFD_STAGES must be 1 (Eager), 2 (DBO), 3 or 4 (XBO)' >&2; exit 2 ;;
+esac
+if ((stages > 1)); then
+  max_seqs=16
+  # This small validation deployment splits decode only. Keep prefill above
+  # the 256-token scheduler limit on both sides.
+  micro+=(--dbo-decode-token-threshold "$stages" --dbo-prefill-token-threshold 1024)
+fi
 
 case "$role" in
   scheduler0|scheduler1)
@@ -23,9 +38,9 @@ case "$role" in
     cmd=(python3 -c 'import torch, fserver_lib as mesh; mesh.init(); mesh.stop()')
     ;;
   attention|ffn)
-    config=$(printf '{"afd":{"role":"%s","connector":"StepMeshAFDConnector","host":"%s","port":%d,"num_attention_ranks":2,"num_ffn_ranks":4,"compute_gate_on_attention":true,"afd_process_group_timeout_s":600,"connector_extra_config":{"capacity_tokens_per_rank":256,"num_lanes":1}}}' "$role" "$RDMA_IP" "$port")
+    config=$(printf '{"afd":{"role":"%s","connector":"StepMeshAFDConnector","host":"%s","port":%d,"num_attention_ranks":2,"num_ffn_ranks":4,"compute_gate_on_attention":true,"afd_process_group_timeout_s":600,"connector_extra_config":{"capacity_tokens_per_rank":256,"num_lanes":%d}}}' "$role" "$RDMA_IP" "$port" "$stages")
     common=(--tensor-parallel-size 1 --enable-expert-parallel --enforce-eager
-      --dtype bfloat16 --max-num-seqs 2 --max-model-len 256
+      --dtype bfloat16 "${micro[@]}" --max-num-seqs "$max_seqs" --max-model-len 256
       --max-num-batched-tokens 256 --additional-config "$config")
     if [[ "$role" == attention ]]; then
       export CUDA_VISIBLE_DEVICES="$a"

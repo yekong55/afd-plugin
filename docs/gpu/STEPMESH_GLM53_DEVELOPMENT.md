@@ -2,6 +2,79 @@
 
 GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
+## DBO 和 XBO 正式服务回归
+
+分支 `feature/stepmesh-dbo-xbo` 基于两个 Fork 合并后的 develop（afd-plugin
+`c7b6999`，StepMesh `1c5a801`）。仍为四层 BF16、TP1、2A4F、256 个专家、Top-8。
+本阶段沿用原有的定向通信协议，StepMesh C++ 扩展无需为微批额外修改。
+
+### 启动与观测
+
+在上文 2A4F 启动命令之前，给 A 和 F 设置**同一个** `AFD_STAGES`。
+默认 1。每种模式重新启动两个 scheduler 和 A/F，等待所有进程 ready。先检查显存与端口。
+脚本为小规模功能验证设置了较低的 decode 阈值，不代表生产调优建议。
+
+| AFD_STAGES | 参数 | 每进程 Lane 数 | 每个 A 最大序列数 |
+| --- | --- | ---: | ---: |
+| 1 | 单阶段 Eager | 1 | 2 |
+| 2 | `--enable-dbo` | 2 | 16 |
+| 3 | `--ubatch-size 3` | 3 | 16 |
+| 4 | `--ubatch-size 4` | 4 | 16 |
+
+微批模式用 `--dbo-decode-token-threshold` 指定最小解码 token 数，等于阶段数。
+Prefill 阈值 1024 大于调度上限 256。所有模式都强制 Eager，未启用 CUDA Graph。
+vLLM 0.34 的 GPU Worker 仅根据 enable_dbo 分配工作区，XBO3 预热时曾在
+`indexer_topk` 触发 `IndexError`。StepMesh A 在模型构造前按实际微批数重建空工作区，
+保留 vLLM 原有的 lane 数和内存池上下文。F 原本就按阶段数初始化。
+
+F 的 `/status` 中 `completed_steps_N_stages` 表示实际完成的 N 阶段步数，缺失表示 0。
+`num_lanes` 仅说明已分配的容量。计数含预热和 DP 对齐的空步，不能解释为用户请求数。
+测试客户端在每次请求前后轮询四个 F，要求连续两次计数不变且各 rank 一致。
+然后比较增量，要求两个大批次都实际拆分，中间的单请求只走单阶段。
+
+### 复现
+
+使用独占的测试端口，确保没有其他客户端。原生服务监听 29400，A 监听 29401，
+两者模型名均为 `glm4l`。关闭逐层采集插件，先生成基线，再用同一 workload 比较。
+两类请求均按 24、1、24 条序列发送，每条贪心解码 4 个 token。文件名必须未被占用。
+
+```bash
+tool=tests/gpu/stepmesh_serve_ubatch.py
+# 原生服务。实测 mixed 基线 max-num-seqs=2，control 基线为 16。
+python3 "$tool" native-mixed.json
+python3 "$tool" native-control.json --control
+# 启动对应 A/F 服务后执行，AFD_STAGES 依次使用 2、3、4。
+python3 "$tool" "control-$AFD_STAGES.json" --stages "$AFD_STAGES" \
+  --reference native-control.json --control
+python3 "$tool" "mixed-$AFD_STAGES.json" --stages "$AFD_STAGES" \
+  --reference native-mixed.json
+```
+
+mixed 使用前文 P、Q 和四次拼接的 P。control 只用 Q 和四次拼接的 P。
+客户端按 choice.index 对齐。任一生成序列分叉都会返回非零，记录首处分叉和原生是否并列，
+不再对已经不同的上下文比较后续 logprob。该测试不验证实际 GPU 内核并行度或加速比。
+
+### 211 实测（2026-12-26）
+
+H20，vLLM 0.34。A 使用 1、6，F 使用 2–5，原生基线在 7。
+在 `phase2-XoGiOZ` 下保留了 dboref、ref16、eager16、stableRef 和下表各轮 JSON 及客户端日志。
+原生对照用 max-num-seqs=2 的 dboref（mixed）和 16 的 stableRef（control）。
+复测时每组先跑 mixed，再跑 control。相同前缀的所选 token 最大 logprob 绝对差小于 0.063。
+
+| 轮次 | mixed 完全一致 | mixed 各 F 拆分步数 | control 完全一致 | control 各 F 拆分步数 |
+| --- | ---: | --- | ---: | --- |
+| DBO2 dbo2b | 47/49 | 3、0、3 | 49/49 | 3、0、3 |
+| XBO3 xbo3d | 48/49 | 3、0、3 | 49/49 | 3、0、3 |
+| XBO4 xbo4a | 46/49 | 3、0、2 | 49/49 | 3、0、3 |
+
+每种模式四个 F 统计一致。初测 dbo1 为 34/49，xbo3c 为 45/49。
+所有 mixed 分叉都发生在 P 的第三个生成位置，原生 dboref 对 41254 和 78995 给出相同最高分，
+候选选择 78995。只把原生 max-num-seqs 调到 16 后也有 21/49 条分叉，单阶段 AFD 上限 16 时
+为 0/49 条分叉。该结果证明原生调度也会改变并列附近的选词，但未定位全部数值差异。
+严格逐序列验收仍未通过，不应使用 control 代替 mixed。后续需要固定相同前缀和批次布局，
+比较两种候选的完整 logits 及每个微批的路由、共享和聚合结果。
+本轮没有验证 CUDA Graph、性能收益或所有专家覆盖。容器相关单测 405 项通过。
+
 ## 第二阶段实测（2026-12-26）
 
 测试基于 afd-plugin `b9846d9` 与 StepMesh `567816d`，两边均包含本次工作区修正。

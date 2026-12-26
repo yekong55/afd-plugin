@@ -84,6 +84,30 @@ class AFDAttentionWorker(Worker):
     # exception for V2. Keep that signature and the same typing boundary.
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the AFD runner through the native worker factory hook."""
+        # vLLM 0.34 allocates two workspace slots for DBO and one otherwise.
+        # XBO needs a separate DSA scratch slot for each active microbatch.
+        parallel = self.vllm_config.parallel_config
+        if parallel.use_ubatching and not parallel.enable_dbo:
+            from afd_plugin.config import STEPMESH_CONNECTOR, parse_afd_config
+
+            if parse_afd_config(self.vllm_config).connector == STEPMESH_CONNECTOR:
+                from vllm.v1.worker.gpu_worker import _num_workspace_lanes
+                from vllm.v1.worker.workspace import (
+                    init_workspace_manager,
+                    reset_workspace_manager,
+                )
+
+                # The native factory just created the manager. No model or
+                # persistent workspace resource exists yet.
+                reset_workspace_manager()
+                init_workspace_manager(
+                    self.device,
+                    parallel.num_ubatches,
+                    _num_workspace_lanes(self.vllm_config),
+                    alloc_context=lambda: self._maybe_get_memory_pool_context(
+                        "workspace"
+                    ),
+                )
         return AFDAttentionModelRunnerV2(self.vllm_config, self.device)  # type: ignore[return-value]
 
 
