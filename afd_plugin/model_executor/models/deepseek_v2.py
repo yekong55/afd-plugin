@@ -24,12 +24,10 @@ from vllm.model_executor.models import deepseek_v2 as native
 from afd_plugin.config import (
     CAMP2P_CONNECTOR,
     ROUTED_EXPERTS_CONNECTORS,
-    STEPMESH_CONNECTOR,
     AFDConfig,
     parse_afd_config,
 )
 from afd_plugin.connectors import AFDExpertRoutingSpec
-from afd_plugin.connectors.gpu.stepmesh.layout import Layout
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
     FFNExpertsSpec,
@@ -665,48 +663,7 @@ class AFDDeepseekV3ForCausalLM(AFDDeepseekV2ForCausalLM):
 
 
 class AFDGlmMoeDsaForCausalLM(AFDDeepseekV2ForCausalLM):
-    """GLM DSA keeps the dense prefix, gate, correction bias and shared MLP on A."""
-
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        if self.afd_config.connector != STEPMESH_CONNECTOR:
-            return False
-        return self.afd_role not in _checkpoint_weight_roles(
-            name,
-            self.config,
-            compute_gate_on_attention=True,
-            attention_shared_experts=True,
-        )
-
-
-class AFDGlmMoeDsaRoutedExperts(AFDDeepseekV2RoutedExperts):
-    """Keep native gate parameters loadable and skip nonlocal expert shards."""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.local_expert_ids = None
-        if self.afd_config.connector == STEPMESH_CONNECTOR:
-            layout = Layout(
-                self.afd_config.num_attention_ranks,
-                vllm_config.model_config.hf_text_config.n_routed_experts,
-                self.afd_config.num_ffn_ranks,
-            )
-            self.local_expert_ids = layout.expert_ids(
-                vllm_config.parallel_config.data_parallel_rank
-            )
-
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        if super().is_unused_checkpoint_weight(name):
-            return True
-        path = layer_weight_path(name)
-        assert path is not None
-        _, _, parts = path
-        return (
-            self.local_expert_ids is not None
-            and parts[0] == "experts"
-            and len(parts) > 1
-            and parts[1].isdigit()
-            and int(parts[1]) not in self.local_expert_ids
-        )
+    pass
 
 
 __all__ = [
@@ -715,5 +672,4 @@ __all__ = [
     "AFDDeepseekV2RoutedExperts",
     "AFDDeepseekV3ForCausalLM",
     "AFDGlmMoeDsaForCausalLM",
-    "AFDGlmMoeDsaRoutedExperts",
 ]
