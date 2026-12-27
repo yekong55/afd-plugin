@@ -289,13 +289,19 @@ def _transport(capture, state):
             capture("returned", torch.cat(results))
             capture("rows", torch.cat([x for x, w in self.routes]))
             capture("coeff", torch.cat([w for x, w in self.routes]))
+            state.frame["aggregation"] = self.aggregation
+            state.frame["planes"] = []
             state.frame["counts"] = [x.numel() for x, w in self.routes]
         result = combine(self, ep, results)
         capture("combined", result)
         return result
 
     def before(self, x, *args, **kwargs):
-        capture("partial", x)
+        frame = getattr(state, "frame", None)
+        if frame is not None and "planes" in frame:
+            frame["planes"].append(x.detach().to("cpu", copy=True))
+            if frame["aggregation"] != "ffn_precise":
+                frame["partial"] = frame["planes"][0]
         return reduce(self, x, *args, **kwargs)
 
     Lane.collect = returned
@@ -316,13 +322,17 @@ def ffn():
     def traced(self, payload, experts):
         y = original(self, payload, experts)
         if (root / "start").exists() and not (root / "done").exists():
-            tag = self._request(payload.context).tag
+            request = self._request(payload.context)
+            tag = request.tag
             path = root / f"f{self.role_rank}-{tag.lane}-{tag.sequence}.pt"
             torch.save(
                 {
                     "x": payload.hidden_states.cpu(),
                     "y": y.cpu(),
                     "counts": list(tag.sizes),
+                    "weights": None
+                    if request.weights is None
+                    else request.weights.cpu(),
                 },
                 path,
             )

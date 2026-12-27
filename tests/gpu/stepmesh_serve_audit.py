@@ -66,7 +66,13 @@ def load_step(directory, rank, step, count):
 
 
 def unpack(directory, frames, stage):
-    """Reconstruct each unweighted row in [DP,token,top-k,hidden] order."""
+    """Reconstruct returned rows in [DP,token,top-k,hidden] order."""
+    mode = frames[0].get("aggregation", "attention")
+    require(mode in ("attention", "ffn", "ffn_precise"), "bad aggregation")
+    require(
+        all(f.get("aggregation", "attention") == mode for f in frames), "mixed modes"
+    )
+    weighted_ffn = mode != "attention"
     x = torch.cat([f["L3.mlp_in"] for f in frames])
     ids = torch.cat([f["experts"] for f in frames])
     w = torch.cat([f["weights"] for f in frames])
@@ -86,6 +92,9 @@ def unpack(directory, frames, stage):
         )
         send = torch.cat([piece["x"] for piece in pieces])
         ret = torch.cat([piece["y"] for piece in pieces])
+        if weighted_ffn:
+            coeff = torch.cat([piece["weights"] for piece in pieces])
+            require(torch.equal(coeff, f["coeff"][:, None]), "StepMesh weight trailer")
         require(torch.equal(f["returned"], ret), "StepMesh return")
         require(torch.equal(f["received"][f["rows"]], send), "StepMesh send")
         cursor = 0
@@ -126,21 +135,37 @@ def unpack(directory, frames, stage):
         require(cursor == len(ret), "unused F rows")
         # Reproduce the actual local accumulation order and BF16 cast.
         partial = torch.zeros_like(f["received"], dtype=torch.float32)
-        partial.index_add_(0, f["rows"], ret.float() * f["coeff"][:, None])
-        require(
-            torch.equal(partial.bfloat16(), f["partial"]), "pre-combine accumulation"
-        )
+        term = ret.float() if weighted_ffn else ret.float() * f["coeff"][:, None]
+        partial.index_add_(0, f["rows"], term)
+        hi = partial.bfloat16()
+        if mode == "ffn_precise":
+            lo = (partial - hi.float()).bfloat16()
+            layers = [torch.zeros_like(hi)] * 4
+            layers[owner * 2 : owner * 2 + 2] = [hi, lo]
+            require(
+                len(f["planes"]) == 4
+                and all(
+                    torch.equal(x, y) for x, y in zip(layers, f["planes"], strict=True)
+                ),
+                "combine planes",
+            )
+        else:
+            require(torch.equal(hi, f["partial"]), "pre-combine accumulation")
         require(torch.equal(f["combined"], f["routed"]), "combine to runner")
     require(consumed.all(), "missing route")
-    weighted = y.float() * w.unsqueeze(-1)
+    weighted = y.float() if weighted_ffn else y.float() * w.unsqueeze(-1)
     partials = []
     for owner in range(2):
         local = torch.zeros_like(x, dtype=torch.float32)
         for expert in ids[ids // 128 == owner].unique(sorted=True):
             r, c = torch.where(ids == expert)
             local[r] += weighted[r, c]
-        partials.append(local.bfloat16())
-    replay = partials[0] + partials[1]
+        hi = local.bfloat16()
+        if mode == "ffn_precise":
+            partials.append(hi.float() + (local - hi.float()).bfloat16().float())
+        else:
+            partials.append(hi)
+    replay = (partials[0] + partials[1]).bfloat16()
     require(
         torch.equal(replay, torch.cat([f["combined"] for f in frames])),
         "combine replay",
@@ -166,7 +191,7 @@ def compare(root, candidate, stages):
             "shadow changed native logits",
         )
         eager = [load_step(root / "e", r, step, 1) for r in range(2)]
-        eager_y, _ = unpack(root / "e", [a["stages"][0] for a in eager], 0)
+        eager_y, eager_w = unpack(root / "e", [a["stages"][0] for a in eager], 0)
         data = [load_step(root / candidate, r, step, count) for r in range(2)]
         if count > 1 and (root / "same").is_dir():
             intervention = load_step(root / "same", 0, step, 1)
@@ -179,6 +204,11 @@ def compare(root, candidate, stages):
                     return t.chunk(count)[stage]
 
                 ref = {k: part(v) for k, v in native["stages"][0].items()}
+                kind = (
+                    "unweighted"
+                    if f.get("aggregation", "attention") == "attention"
+                    else "weighted"
+                )
                 base = {
                     k: part(v) for k, v in eager[rank]["stages"][0].items() if k in ref
                 }
@@ -213,9 +243,13 @@ def compare(root, candidate, stages):
                         aligned(other, other["weights"]), aligned(f, f["weights"])
                     )
                     source = (
-                        other["unweighted"]
+                        other[kind]
                         if label == "native"
-                        else part(eager_y[rank])
+                        else part(
+                            eager_y[rank]
+                            if kind == "unweighted"
+                            else eager_w[rank].bfloat16()
+                        )
                     )
                     m["expert"] = metric(aligned(other, source), aligned(f, ys[rank]))
                     rec[label] = m
@@ -264,7 +298,7 @@ def compare(root, candidate, stages):
                         aligned(small_f, small_f["weights"]), aligned(f, f["weights"])
                     )
                     same["expert"] = metric(
-                        aligned(small_f, small_f["unweighted"]), aligned(f, ys[rank])
+                        aligned(small_f, small_f[kind]), aligned(f, ys[rank])
                     )
                     same["weighted"] = metric(
                         aligned(small_f, small_f["weighted"]), aligned(f, w.bfloat16())
@@ -300,7 +334,7 @@ def compare(root, candidate, stages):
                             "intervention routes",
                         )
                         control = {}
-                        for key in ("weights", "unweighted"):
+                        for key in ("weights", kind):
                             actual = f["weights"] if key == "weights" else ys[rank]
                             control[key] = metric(
                                 part(aligned(z, z[key])), aligned(f, actual)

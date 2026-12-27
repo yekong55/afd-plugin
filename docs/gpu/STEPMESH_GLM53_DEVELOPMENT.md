@@ -2,6 +2,84 @@
 
 GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
+## 专家聚合精度实验（211，2026-12-27）
+
+四层 GLM-5.3、BF16、2A4F、每 F 64 个专家。保留默认 attention。
+本轮 8 张 H20 全部启用 MIG，现有 0.34 容器无法初始化 CUDA。
+以下结果来自上次六卡实验留下的真实张量、211 上的 CPU 回放和帧编解码。
+新模式的 F 端内核、DeepEP 重复使用 handle、非对称 RDMA 实传、耗时和吞吐仍待 GPU 验证。
+
+### 开关与数据流
+
+在 A/F 启动前设置相同的 `AFD_AGGREGATION`，启动脚本将其传入
+`connector_extra_config.aggregation`，TCPStore 在注册 RDMA 前核对各进程的选择。
+
+| 模式 | 专家权重应用位置 | 跨 A 聚合 |
+| --- | --- | --- |
+| attention | F 传回未加权 BF16，A 按 FP32 权重相乘 | FP32 局部累加，转 BF16 后 Combine 一次 |
+| ffn | FP32 权重随请求发送，传入 RoutedRows.topk_weights，A 不再乘权重 | 同上 |
+| ffn_precise | 同 ffn | EP2 诊断模式，每个 owner 的高位和残差分别执行 Combine，共四次 |
+
+加权请求的布局为原始头部、连续 BF16 隐藏向量、连续 FP32 权重。权重与专家分段内的行一一对应。
+回包仍使用原始宽度。空 peer 只发送头部。两侧按最大请求注册稳定槽，预热覆盖完整请求和响应。
+每槽额外预留 4 × capacity 字节。当前默认容量为 4096 行，每个 lane 每 A 多 64 KiB，每 F 多 32 KiB。
+实际模型使用 vLLM 0.34 TritonExperts 时，GEMM2 在写入 BF16 前应用权重。旧 TokenCheck 假定未加权回包，
+新模式请使用下文的 fixed 采集器和审计器，审计器会检查权重尾部、各次 Combine 输入和最终重算。
+
+高精度模式令 H = BF16(S)，L = BF16(S - FP32(H))。S 是 owner 的 FP32 局部和。
+每次只有一个 owner 发送非零平面，另一侧发送零。源 A 在 FP32 中复原两份 H + L 再求和，最后转 BF16。
+L 本身有舍入，不能保证与原生逐元素相等。四次调用的代价较高，仅建议用于误差定位。
+
+### 结果与解释
+
+对每个微批按专家 ID 对齐。先要求原生同输入的未加权结果和 F 输出完全相同，
+再使用原生 GEMM2 采集的加权结果作为新 F 输出的估计。Eager 与 DBO2 的权重完全匹配。
+XBO3/4 复用 DBO2 同输入控制组，权重最大相对 L2 偏差 1.82e-7，结果属于近似估计。
+每行三个数依次对应 attention、ffn、ffn_precise。误差为最大逐向量相对 L2，包含 prefill。
+
+| 批次 | 同一 MoE 输入的 Routed 误差 | 对原生整批的 Routed 误差 | 对原生整批的完整 Logits 误差 | argmax 分叉 / 48 |
+| --- | --- | --- | --- | --- |
+| Eager | 0.3870% / 0.3081% / 0.0107% | 0.3870% / 0.3081% / 0.0107% | 0.3332% / 0.3302% / 0% | 0 / 0 / 0 |
+| DBO2 | 0.3870% / 0.3037% / 0.0165% | 0.4656% / 0.4647% / 0.4207% | 0.4559% / 0.4539% / 0.4631% | 2 / 2 / 3 |
+| XBO3、XBO4 各自 | 0.3870% / 0.3037% / 0.0165% | 0.4656% / 0.4647% / 0.4207% | 0.4559% / 0.4539% / 0.4631% | 2 / 2 / 3 |
+
+Logits 只计算 DP0 的 12 条提示 × 4 个位置，使用真实 BF16 Norm 和 LM Head 在 CPU 计算 154880 维输出。
+原方案重算的 final_norm 与原始采集完全一致。原生整批 CPU 头与 GPU Logits 最大相对 L2 差 0.02084%。
+表内 Logits 均对同一个 CPU 头比较。聚合误差较小也可能改变与上游舍入误差的抵消关系。
+
+### 通信量
+
+每种模式均有 1920 条路由。使用生产 Slot 编解码器在 CPU 打包并校验每个请求和权重，回包按相同尺寸打包。
+下表为两张 A 合计的 StepMesh 双向帧字节数，含每帧 576 字节头部，不含预热和网络协议开销。
+
+| 批次 | attention | ffn 或 ffn_precise | 增量 |
+| --- | ---: | ---: | ---: |
+| Eager | 47,204,352 | 47,212,032 | 7,680 |
+| DBO2 | 47,218,176 | 47,225,856 | 7,680 |
+| XBO3 | 47,232,000 | 47,239,680 | 7,680 |
+| XBO4 | 47,245,824 | 47,253,504 | 7,680 |
+
+每条路由增加 4 字节，双向帧增加约 0.0163%，无新增 StepMesh 请求。DeepEP Dispatch 不变。
+各模式的 Combine 逻辑输入合计从 5,873,664 字节（attention、ffn）变为 23,494,656 字节（ffn_precise）。
+这包含本地行及零平面，不等同实测 NVLink 流量。额外拷贝与四次集合通信的延迟尚未测量。
+
+### 复现与待验收
+
+```bash
+# 使用下节固定采集的原方案目录。输出四行 JSON，按 e、b2、b3、b4 排列。
+CUDA_VISIBLE_DEVICES="" python3 -m tests.gpu.stepmesh_precision_replay "$root" \
+  --bf16 "$MODEL_PATH" > precision.jsonl
+# GPU 恢复后，在下节固定采集步骤中，分别对三个模式启动所有 A/F 角色。
+export AFD_AGGREGATION=ffn
+export AFD_STAGES=2
+```
+
+原始 CPU 报告保存在 211 的 phase2-XoGiOZ/prec-6uxZHA/validate.jsonl。
+dp0_head 记录在每个 step 的最后一条记录上。实传验证应保留旧 e 目录作为基线，
+新模式另取目录名，例如 ffn-b2。采集时各进程共享新目录，离线运行
+`python3 -m tests.gpu.stepmesh_serve_audit "$root" ffn-b2 2`。
+延迟测试需关闭采集，预热后分别测量打包、StepMesh 往返、Combine 和整步耗时。
+
 ## DBO 和 XBO 正式服务回归
 
 分支 `feature/stepmesh-dbo-xbo` 基于两个 Fork 合并后的 develop（afd-plugin

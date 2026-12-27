@@ -37,7 +37,8 @@ def test_metric():
         metric(x, x * float("inf"))
 
 
-def test_transport_and_combine(tmp_path):
+@pytest.mark.parametrize("mode", ["attention", "ffn", "ffn_precise"])
+def test_transport_and_combine(tmp_path, mode):
     # Both owners see the same two tokens, in reverse DP order.
     x = torch.tensor([[1.0], [2.0]], dtype=torch.bfloat16)
     frames = []
@@ -46,6 +47,9 @@ def test_transport_and_combine(tmp_path):
         for i in range(2):
             index = 2 * owner + i
             piece = dict(x=x.flip(0), y=x.flip(0) + index, counts=[2] + [0] * 63)
+            if mode != "attention":
+                piece["weights"] = torch.full((2, 1), 0.25)
+                piece["y"] *= 0.25
             torch.save(piece, tmp_path / f"f{index}-1-9.pt")
             pieces.append(piece["y"])
         frames.append(
@@ -56,7 +60,8 @@ def test_transport_and_combine(tmp_path):
                 returned=torch.cat(pieces),
                 rows=torch.tensor([0, 1, 0, 1]),
                 coeff=torch.full((4,), 0.25),
-                partial=sum(pieces) * 0.25,
+                aggregation=mode,
+                partial=sum(pieces) * (0.25 if mode == "attention" else 1),
                 combined=x[owner : owner + 1] + 1.5,
                 routed=x[owner : owner + 1] + 1.5,
                 experts=torch.tensor([[0, 64, 128, 192]]),
@@ -64,7 +69,22 @@ def test_transport_and_combine(tmp_path):
                 **{"L3.mlp_in": x[owner : owner + 1]},
             )
         )
+        if mode == "ffn_precise":
+            planes = [torch.zeros_like(x)] * 4
+            planes[2 * owner] = frames[-1]["partial"]
+            frames[-1]["planes"] = planes
     y, _ = unpack(tmp_path, frames, 1)
+    if mode != "attention":
+        assert y[0].flatten().tolist() == [0.25, 0.5, 0.75, 1]
+        if mode == "ffn_precise":
+            frames[0]["planes"][1] = x
+            with pytest.raises(ValueError, match="combine planes"):
+                unpack(tmp_path, frames, 1)
+            frames[0]["planes"][1] = torch.zeros_like(x)
+        frames[0]["coeff"] += 1
+        with pytest.raises(ValueError, match="weight trailer"):
+            unpack(tmp_path, frames, 1)
+        return
     assert y[0].flatten().tolist() == [1, 2, 3, 4]
     for key, reason in (
         ("returned", "return"),
