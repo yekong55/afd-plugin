@@ -273,6 +273,22 @@ def _transport(capture, state):
     from afd_plugin.connectors.gpu.stepmesh.deepep_comm import Dispatch
     from afd_plugin.connectors.gpu.stepmesh.transport import Lane
 
+    dispatch = deep_ep.Buffer.dispatch
+
+    def trace_dispatch(self, *args, **kwargs):
+        result = dispatch(self, *args, **kwargs)
+        frame = getattr(state, "frame", None)
+        if frame is not None:
+            _, ids, weights, _, handle, _ = result
+            capture("local_ids", ids)
+            capture("local_weights", weights)
+            frame["handle"] = tuple(
+                v.detach().to("cpu", copy=True) if torch.is_tensor(v) else v
+                for v in handle
+            )
+        return result
+
+    deep_ep.Buffer.dispatch = trace_dispatch
     collect = Lane.collect
     combine = Dispatch.combine
     reduce = deep_ep.Buffer.combine
@@ -317,16 +333,45 @@ def ffn():
     from afd_plugin.connectors.gpu.stepmesh.connector import StepMeshAFDConnector
 
     root = Path(os.environ["GLM_FIXED_TRACE"])
+    from afd_plugin.model_executor.ffn.gpu.routed_experts import FFNRoutedExperts
+    from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
+        DeepEPV2WorkerPrepareAndFinalize,
+    )
+
+    debug = threading.local()
+    run = FFNRoutedExperts._run
+    global_ids = DeepEPV2WorkerPrepareAndFinalize._global_ids
+
+    def trace_run(self, layer, rows, out):
+        if getattr(debug, "active", False):
+            mapping = layer.expert_map
+            debug.data["expert_map"] = None if mapping is None else mapping.cpu()
+        return run(self, layer, rows, out)
+
+    def trace_ids(self, rows):
+        ids = global_ids(self, rows)
+        if getattr(debug, "active", False):
+            debug.data["global_ids"] = ids.detach().to("cpu", copy=True)
+        return ids
+
+    FFNRoutedExperts._run = trace_run
+    DeepEPV2WorkerPrepareAndFinalize._global_ids = trace_ids
     original = StepMeshAFDConnector.run_experts
 
     def traced(self, payload, experts):
-        y = original(self, payload, experts)
+        debug.active = (root / "start").exists() and not (root / "done").exists()
+        debug.data = {}
+        try:
+            y = original(self, payload, experts)
+        finally:
+            debug.active = False
         if (root / "start").exists() and not (root / "done").exists():
             request = self._request(payload.context)
             tag = request.tag
             path = root / f"f{self.role_rank}-{tag.lane}-{tag.sequence}.pt"
             torch.save(
                 {
+                    **debug.data,
                     "x": payload.hidden_states.cpu(),
                     "y": y.cpu(),
                     "counts": list(tag.sizes),
