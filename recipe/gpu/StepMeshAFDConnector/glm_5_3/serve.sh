@@ -18,6 +18,7 @@ case "$aggregation" in
 esac
 micro=()
 max_seqs=2
+if [[ ${GLM_GRAPH_TRACE:-0} == 1 || -n ${AFD_LIVE_TRACE:-} ]]; then max_seqs=16; fi
 case "$stages" in
   1) ;;
   2) micro=(--enable-dbo) ;;
@@ -43,12 +44,25 @@ case "$role" in
     cmd=(python3 -c 'import torch, fserver_lib as mesh; mesh.init(); mesh.stop()')
     ;;
   attention|ffn)
-    config=$(printf '{"afd":{"role":"%s","connector":"StepMeshAFDConnector","host":"%s","port":%d,"num_attention_ranks":2,"num_ffn_ranks":4,"compute_gate_on_attention":true,"afd_process_group_timeout_s":600,"connector_extra_config":{"capacity_tokens_per_rank":256,"num_lanes":%d,"aggregation":"%s"}}}' "$role" "$RDMA_IP" "$port" "$stages" "$aggregation")
-    common=(--tensor-parallel-size 1 --enable-expert-parallel --enforce-eager
+    execution=(--enforce-eager)
+    graph_option=""
+    if [[ ${AFD_GRAPH_MAX_ROWS:-0} != 0 ]]; then
+      [[ $AFD_GRAPH_MAX_ROWS =~ ^[1-9][0-9]{0,5}$ ]] || exit 2
+      max_seqs=16
+      graph_option=',"graph_max_rows":'"$AFD_GRAPH_MAX_ROWS"
+      sizes=4,8,12
+      if [[ $stages == 3 ]]; then sizes=3,6,9,12; fi
+      execution=(--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":['"$sizes"']}')
+    fi
+    config=$(printf '{"afd":{"role":"%s","connector":"StepMeshAFDConnector","host":"%s","port":%d,"num_attention_ranks":2,"num_ffn_ranks":4,"compute_gate_on_attention":true,"afd_process_group_timeout_s":600,"connector_extra_config":{"capacity_tokens_per_rank":256,"num_lanes":%d,"aggregation":"%s"%s}}}' "$role" "$RDMA_IP" "$port" "$stages" "$aggregation" "$graph_option")
+    common=(--tensor-parallel-size 1 --enable-expert-parallel "${execution[@]}"
       --dtype bfloat16 "${micro[@]}" --max-num-seqs "$max_seqs" --max-model-len 256
       --max-num-batched-tokens 256 --additional-config "$config")
     if [[ "$role" == attention ]]; then
       export CUDA_VISIBLE_DEVICES="$a"
+      if [[ ${GLM_GRAPH_TRACE:-0} == 1 || -n ${AFD_LIVE_TRACE:-} ]]; then
+        common+=(--no-enable-prefix-caching)
+      fi
       # Leave time for both mesh barriers and DeepEP destruction before TERM.
       export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS="${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS:-15}"
       cmd=(vllm serve "$MODEL_PATH" --data-parallel-size 2 --served-model-name glm4l

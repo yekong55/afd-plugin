@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from tests.gpu.stepmesh_serve_fixed import BATCH, PREFIX, PROMPTS
 
 
-def run(directory, native, chunks=False):
+def run(directory, native, chunks=False, dynamic=False):
     base = "http://127.0.0.1:" + ("29400" if native else "29401")
     for _ in range(210):
         try:
@@ -49,7 +49,23 @@ def run(directory, native, chunks=False):
 
     directory.mkdir(exist_ok=True)
     (directory / "start").touch(exist_ok=False)
-    if chunks:
+    if dynamic:
+        from tests.gpu.stepmesh_serve_fixed import DYNAMIC_BATCHES
+
+        if native or chunks:
+            raise ValueError("Dynamic batches require two A ranks")
+        replies = []
+        with ThreadPoolExecutor(2) as pool:
+            for index, size in enumerate(DYNAMIC_BATCHES):
+                prompts = [
+                    PROMPTS[i % BATCH][:-1] + [13 + i + index] for i in range(size)
+                ]
+                (directory / f"batch-{index}").mkdir()
+                tmp = directory / "batch.tmp"
+                tmp.write_text(str(index))
+                tmp.replace(directory / "batch")
+                replies.append(list(pool.map(send, range(2))))
+    elif chunks:
         if not native:
             raise ValueError("Chunk controls require --native")
         replies = []
@@ -74,5 +90,6 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--chunks", action="store_true")
+    parser.add_argument("--dynamic", action="store_true")
     args = parser.parse_args()
-    run(args.directory, args.native, args.chunks)
+    run(args.directory, args.native, args.chunks, args.dynamic)

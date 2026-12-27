@@ -12,7 +12,14 @@ PROMPTS = [[3973, 279, 1156, 71664, 6203, 6193, 13 + i] for i in range(BATCH)]
 _installed = False
 
 
+DYNAMIC_BATCHES = (12, 4, 8, 16, 1, 7, 12)
+
+
 def _layout(root):
+    current = root / "batch"
+    if current.exists():
+        index = int(current.read_text())
+        return root / f"batch-{index}", DYNAMIC_BATCHES[index]
     schedule = root / "chunk"
     if schedule.exists():
         stages, stage = map(int, schedule.read_text().split())
@@ -53,6 +60,11 @@ def _gate():
 
 def register():
     global _installed
+    if os.getenv("AFD_LIVE_TRACE"):
+        from tests.gpu.stepmesh_live_trace import register as register_live
+
+        register_live()
+        return
     root = os.getenv("GLM_FIXED_TRACE")
     if not root or _installed:
         return
@@ -60,6 +72,9 @@ def register():
 
     _installed = True
     _gate()
+    from tests.gpu.stepmesh_native_ubatch import prepare_native
+
+    prepare = prepare_native()
 
     def attach(module, args):
         if type(module).__name__ in {
@@ -67,9 +82,58 @@ def register():
             "AFDGlmMoeDsaForCausalLM",
         }:
             handle.remove()
-            _instrument(module, Path(root))
+            if prepare is not None:
+                prepare(module.model)
+            if os.getenv("GLM_GRAPH_TRACE") == "1":
+                _graph_logits(module, Path(root))
+            else:
+                _instrument(module, Path(root))
 
     handle = torch.nn.modules.module.register_module_forward_pre_hook(attach)
+
+
+def _graph_logits(model, root):
+    """Collect outside model capture. Per-layer CPU hooks invalidate CUDA graphs."""
+    import torch
+    from vllm.distributed.parallel_state import get_dp_group
+
+    rank = get_dp_group().rank_in_group
+    step = 0
+    target = root
+    logits = model.compute_logits
+    replayed = []
+    if os.environ.get("GLM_GRAPH_TRACE") == "1":
+        from afd_plugin.connectors.gpu.stepmesh.graphs import SegmentedGraph
+
+        original = SegmentedGraph.replay
+
+        def replay(graph):
+            original(graph)
+            replayed.append((id(graph), len(graph.ops) // 2, graph.calls))
+
+        SegmentedGraph.replay = replay
+
+    def finish(*args, **kwargs):
+        nonlocal step, target
+        output = logits(*args, **kwargs)
+        path, size = _layout(root)
+        if path != target:
+            target, step = path, 0
+        if (root / "start").exists() and step <= len(PREFIX):
+            if output.shape != (size, 154880):
+                raise ValueError(f"Unexpected logits {output.shape}")
+            torch.save(
+                {"logits": output.detach().cpu(), "replays": list(replayed)},
+                target / f"a{rank}-{step}.pt",
+            )
+            if step < len(PREFIX):
+                output = torch.full_like(output, -torch.inf)
+                output[:, PREFIX[step]] = 0
+            step += 1
+        replayed.clear()
+        return output
+
+    model.compute_logits = finish
 
 
 def _instrument(model, root):
@@ -215,6 +279,8 @@ def _instrument(model, root):
         last.mlp.register_forward_pre_hook(replace_moe, prepend=True)
         last.register_forward_hook(replace_residual, prepend=True)
 
+    if native and (source or os.getenv("GLM_PROBE_PROJ") == "1"):
+
         def check_projection(name):
             def probe(module, args, output):
                 if not getattr(state, "frame", None) or not step:
@@ -327,6 +393,10 @@ def _transport(capture, state):
 
 def ffn():
     import runpy
+
+    if os.getenv("GLM_GRAPH_TRACE") == "1":
+        runpy.run_module("afd_plugin.ffn_faas", run_name="__main__")
+        return
 
     import torch
 
