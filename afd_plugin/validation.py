@@ -249,8 +249,10 @@ def validate_gpu_model_runner_v2_config(
             raise RuntimeError("StepMesh requires tensor_parallel_size=1")
         from afd_plugin.connectors.gpu.stepmesh.layout import StepMeshConfig
 
-        StepMeshConfig.for_parallel(afd_config.connector_extra_config, parallel)
-        if not vllm_config.model_config.enforce_eager:
+        options = StepMeshConfig.for_parallel(
+            afd_config.connector_extra_config, parallel
+        )
+        if not vllm_config.model_config.enforce_eager and not options.graph_max_rows:
             raise RuntimeError("StepMesh requires enforce_eager=True")
     if afd_config.connector in ROUTED_EXPERTS_CONNECTORS:
         if expected_role == "ffn" and parallel.tensor_parallel_size != 1:
@@ -307,7 +309,14 @@ def validate_gpu_model_runner_v2_config(
     if not has_afd_model_registration(vllm_config.model_config):
         raise RuntimeError("AFD ModelRunnerV2 requires a registered AFD model")
 
-    return validate_cuda_graph_mode(vllm_config, role=expected_role)
+    policy = validate_cuda_graph_mode(vllm_config, role=expected_role)
+    if afd_config.connector == STEPMESH_CONNECTOR and expected_role == "ffn":
+        from dataclasses import replace
+
+        # Each lane graphs the local expert kernel. The outer loop must
+        # consume fresh request headers even on repeated decode descriptors.
+        return replace(policy, enable_ffn_graph_cache=False)
+    return policy
 
 
 def validate_npu_model_runner_v2_config(

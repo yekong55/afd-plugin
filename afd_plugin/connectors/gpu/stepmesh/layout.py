@@ -16,6 +16,7 @@ from afd_plugin.connectors.base import ConnectorExtraInfo
 @dataclass(frozen=True)
 class StepMeshConfig(ConnectorExtraInfo):
     capacity_tokens_per_rank: int | None = None
+    graph_max_rows: int | None = None
     num_lanes: int = 1
     timeout_ms: int = 60000
     aggregation: str = "attention"

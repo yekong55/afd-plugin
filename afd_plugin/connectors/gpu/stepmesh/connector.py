@@ -102,6 +102,7 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
         # Populated only for deterministic token validation, after warmup.
         self.token_checks: dict[tuple[int, int], TokenCheck] | None = None
         self.layers: tuple[int, ...] = ()
+        self.expert_graphs = {}
         self.enable_nvtx = False
         self.ready = False
 
@@ -223,6 +224,15 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
         import torch
 
         from .deepep_comm import dispatch
+        from .graphs import active_graph
+
+        if (graph := active_graph()) is not None:
+            graph.boundary(
+                lambda: self.send_attn_output(
+                    hidden_states, context, topk_ids=topk_ids, topk_weights=topk_weights
+                )
+            )
+            return
 
         meta = context.metadata
         stage = self._stage(meta.stage_idx, ffn=False)
@@ -270,6 +280,11 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
     def recv_ffn_output(
         self, ref_tensor: torch.Tensor, ubatch_idx: int = 0, **kwargs: Any
     ) -> torch.Tensor:
+        from .graphs import active_graph
+
+        if (graph := active_graph()) is not None:
+            graph.boundary(lambda: self.recv_ffn_output(ref_tensor, ubatch_idx))
+            return ref_tensor
         stage = self._stage(ubatch_idx, ffn=False)
         if stage.dispatch is None:
             raise RuntimeError("no pending StepMesh dispatch")
@@ -359,7 +374,19 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
                     payload.context.metadata.layer_idx,
                     payload.context.metadata.stage_idx,
                 ):
-                    experts(rows, out)
+                    limit = self.config.graph_max_rows
+                    if limit and self.control_plane.replaying and x.size(0) <= limit:
+                        from .graphs import ExpertGraph
+
+                        meta = payload.context.metadata
+                        key = (meta.layer_idx, meta.stage_idx)
+                        if key not in self.expert_graphs:
+                            self.expert_graphs[key] = ExpertGraph(
+                                rows, min(limit, self.capacity)
+                            )
+                        self.expert_graphs[key].run(experts, rows, out)
+                    else:
+                        experts(rows, out)
             meta = payload.context.metadata
             check = self._token_check(meta.layer_idx, meta.stage_idx)
             if check is not None:
@@ -408,4 +435,5 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
             self.ep.destroy()
             self.ep = None
         self.stages.clear()
+        self.expert_graphs.clear()
         self.token_checks = None

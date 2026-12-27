@@ -57,7 +57,7 @@ class GPUFFNConfig:
         if self.connector == STEPMESH_CONNECTOR:
             from afd_plugin.connectors.gpu.stepmesh.layout import StepMeshConfig
 
-            if self.graph:
+            if self.graph and not self.connector_extra_config.get("graph_max_rows"):
                 raise ValueError("gpu-stepmesh requires --enforce-eager")
             if self.dbo and self.ubatch_size > DBO_LANES:
                 raise ValueError("StepMesh XBO requires --ubatch-size without DBO")
