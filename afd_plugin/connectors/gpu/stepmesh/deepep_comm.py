@@ -48,6 +48,8 @@ class Dispatch:
     handle: tuple
     received: torch.Tensor
     routes: list[tuple[torch.Tensor, torch.Tensor]]
+    aggregation: str = "attention"
+    owner: int = 0
 
     def parts(self) -> list[torch.Tensor]:
         return [self.received.index_select(0, rows) for rows, _ in self.routes]
@@ -58,11 +60,39 @@ class Dispatch:
         for (indices, weights), y in zip(self.routes, results, strict=True):
             if y.shape != (indices.numel(), self.received.shape[1]):
                 raise ValueError("wrong expert result shape")
-            summed.index_add_(0, indices, y.float() * weights[:, None])
+            contribution = y.float()
+            if self.aggregation == "attention":
+                contribution = contribution * weights[:, None]
+            summed.index_add_(0, indices, contribution)
+        if self.aggregation == "ffn_precise":
+            return self._precise(ep, summed)
         output, _, _ = ep.combine(
             summed.bfloat16(), handle=self.handle, async_finish=False
         )
         return output
+
+    def _precise(self, ep: Buffer, summed: torch.Tensor) -> torch.Tensor:
+        """EP2 reference path: avoid BF16 reduction between owners.
+
+        Reuse the inverse routing handle. Each collective contains only one
+        nonzero owner, so reduction transports each BF16 plane unchanged.
+        All ranks participate even for an empty destination.
+        """
+        high = summed.bfloat16()
+        low = (summed - high.float()).bfloat16()
+        zeros = torch.zeros_like(high)
+        recovered = []
+        for owner in range(2):
+            planes = []
+            for plane in (high, low):
+                result, _, _ = ep.combine(
+                    plane if owner == self.owner else zeros,
+                    handle=self.handle,
+                    async_finish=False,
+                )
+                planes.append(result.float())
+            recovered.append(planes[0] + planes[1])
+        return (recovered[0] + recovered[1]).bfloat16()
 
 
 def dispatch(

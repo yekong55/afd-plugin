@@ -58,8 +58,12 @@ class Slot:
         num_experts: int,
         per_ffn: int = 1,
         per_expert_limit: int | None = None,
+        weighted: bool = False,
     ):
-        size = slot_bytes(capacity, width, per_ffn)
+        if weighted and width % 2:
+            raise ValueError("FP32 weight trailer needs even BF16 width")
+        self.weighted = weighted
+        size = slot_bytes(capacity, width + (2 if weighted else 0), per_ffn)
         self.per_ffn = per_ffn
         self.per_expert_limit = (
             capacity if per_expert_limit is None else per_expert_limit
@@ -95,6 +99,47 @@ class Slot:
 
     def size(self, rows: int) -> int:
         return self.header + rows * self.width * BF16_BYTES
+
+    def request_size(self, rows: int) -> int:
+        return self.size(rows) + (4 * rows if self.weighted else 0)
+
+    def pack_request(
+        self, tag: Tag, x, weights: list[torch.Tensor] | None
+    ) -> torch.Tensor:
+        frame = self.pack(tag, x)
+        if not self.weighted:
+            if weights is not None:
+                raise ValueError("unexpected StepMesh weights")
+            return frame
+        request = self.tx[: self.request_size(tag.rows)]
+        trailer = request[frame.numel() :].view(torch.float32)
+        if tag.sequence == WARMUP:
+            trailer.fill_(1)
+        else:
+            if weights is None:
+                raise ValueError("missing StepMesh weights")
+            for dst, src in zip(trailer.split(tag.sizes), weights, strict=True):
+                if (
+                    src.shape != dst.shape
+                    or src.dtype != dst.dtype
+                    or src.device != dst.device
+                ):
+                    raise ValueError("invalid StepMesh weights")
+                dst.copy_(src)
+        return request
+
+    def unpack_request(self, frame: torch.Tensor, sequence: int, layer: int):
+        if not self.weighted:
+            tag, x = self.unpack(frame, sequence, layer)
+            return tag, x, None
+        if frame.ndim != 1 or frame.dtype != torch.uint8 or frame.numel() < self.header:
+            raise ValueError("invalid weighted StepMesh request")
+        rows, remainder = divmod(frame.numel() - self.header, 2 * self.width + 4)
+        if remainder:
+            raise ValueError("invalid weighted StepMesh request length")
+        offset = self.size(rows)
+        tag, x = self.unpack(frame[:offset], sequence, layer, rows)
+        return tag, x, frame[offset:].view(torch.float32).view(rows, 1)
 
     def pack(
         self, tag: Tag, x: torch.Tensor | list[torch.Tensor] | None

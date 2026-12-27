@@ -81,8 +81,17 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
             self.config.capacity_tokens_per_rank
             or vllm_config.scheduler_config.max_num_batched_tokens
         )
+        self.weighted = self.config.aggregation != "attention"
+        if self.config.aggregation == "ffn_precise" and self.attn_size != 2:
+            raise ValueError("ffn_precise is an EP2 diagnostic")
+        # Both stable slots reserve space for a request trailer. Replies
+        # always use the original BF16 width.
         self.buffer_plan = plan_buffers(
-            self.layout, self.width, self.limit, self.config.num_lanes, top_k=self.top_k
+            self.layout,
+            self.width + (2 if self.weighted else 0),
+            self.limit,
+            self.config.num_lanes,
+            top_k=self.top_k,
         )
         self.capacity = self.buffer_plan.rows_per_ffn
         self.control_plane = ControlPlane(afd_config, role_rank, self.config.num_lanes)
@@ -144,7 +153,12 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
                 "StepMesh expects matching contiguous BF16 experts on each FFN"
             )
         self.control_plane.connect(
-            self.layers, self.width, self.top_k, self.capacity, self.layout.experts
+            self.layers,
+            self.width,
+            self.top_k,
+            self.capacity,
+            self.layout.experts,
+            self.config.aggregation,
         )
         if not self.is_ffn:
             self.ep, self.index_dtype = create_buffer(
@@ -163,6 +177,7 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
                 device,
                 self.config.timeout_ms,
                 self.buffer_plan.rows_per_expert,
+                weighted=self.weighted,
             )
             for i in range(self.config.num_lanes)
         ]
@@ -246,7 +261,10 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
             if check is not None:
                 check.split(parts)
             with self._range("stepmesh.submit", meta.layer_idx, meta.stage_idx):
-                stage.lane.submit(meta.layer_idx, parts)
+                route.aggregation = self.config.aggregation
+                route.owner = self.role_rank
+                weights = [w for _, w in route.routes] if self.weighted else None
+                stage.lane.submit(meta.layer_idx, parts, weights)
             stage.dispatch = (route, meta.total_tokens)
 
     def recv_ffn_output(
@@ -316,7 +334,7 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
         with stage.execute(x, out):
             if x.size(0):
                 shape = (x.size(0), 1)
-                # Each row is one unweighted route. vLLM converts local slots
+                # Each row is one route. vLLM converts local slots
                 # to global IDs with the layer's EP offset. Empty groups have
                 # repeated ends, so slots never shift when an expert is idle.
                 ends = None
@@ -331,7 +349,9 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
                     x,
                     None,
                     ids,
-                    torch.ones(shape, dtype=torch.float32, device=x.device),
+                    request.weights
+                    if request.weights is not None
+                    else torch.ones(shape, dtype=torch.float32, device=x.device),
                     expert_ends=ends,
                 )
                 with self._range(
@@ -349,6 +369,8 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
     def _token_check(self, layer: int, stage: int) -> TokenCheck | None:
         if self.token_checks is None:
             return None
+        if self.weighted:
+            raise ValueError("legacy token checks assume unweighted FFN outputs")
         return self.token_checks[layer, stage]
 
     def _request(self, context: AFDTransferContext) -> Request:

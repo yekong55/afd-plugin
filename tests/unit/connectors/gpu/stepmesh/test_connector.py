@@ -33,7 +33,8 @@ def peers(metadata, monkeypatch, tmp_path, request):
 
     lanes, layers, *options = getattr(request, "param", (2, (3,)))
     capacity = options[0] if options else 4
-    experts, top_k = options[1:] or (4, 2)
+    experts, top_k = options[1:3] or (4, 2)
+    aggregation = options[3] if len(options) > 3 else "attention"
     meshes = [MeshGroup(), MeshGroup()]
     ep = EPGroup()
 
@@ -58,6 +59,9 @@ def peers(metadata, monkeypatch, tmp_path, request):
         ffn = index >= 2
         rank = index - 2 if ffn else index
         cfg = config(ffn, rank, lanes)
+        cfg.additional_config["afd"]["connector_extra_config"]["aggregation"] = (
+            aggregation
+        )
         cfg.scheduler_config.max_num_batched_tokens = capacity
         cfg.model_config.get_num_experts = lambda: experts
         cfg.model_config.get_num_experts_per_tok = lambda: top_k
@@ -88,8 +92,9 @@ def _execute(peer, metadata, routes, stage):
 
         def expert(rows, out):
             assert rows.top_k == 1 and torch.all(rows.route_ids() == 0)
-            assert torch.all(rows.topk_weights == 1)
-            out.copy_(rows.x * (peer.role_rank + 1))
+            if not peer.weighted:
+                assert torch.all(rows.topk_weights == 1)
+            out.copy_(rows.x.float() * (peer.role_rank + 1) * rows.topk_weights)
 
         result = peer.run_experts(payload, expert)
         peer.send_ffn_output(result, payload.context)
@@ -112,6 +117,11 @@ def _execute(peer, metadata, routes, stage):
     return n
 
 
+@pytest.mark.parametrize(
+    "peers",
+    [(2, (3,), 4, 4, 2, mode) for mode in ("attention", "ffn", "ffn_precise")],
+    indirect=True,
+)
 def test_routed_round_trip_with_same_owner_cross_owner_and_empty_experts(
     peers, metadata
 ):
@@ -133,7 +143,13 @@ def test_routed_round_trip_with_same_owner_cross_owner_and_empty_experts(
 
 @pytest.mark.parametrize(
     "peers,expert_count,top_k",
-    [((1, (3,), 4, 4, 2), 4, 2), ((1, (3,), 4, 256, 8), 256, 8)],
+    [
+        ((1, (3,), 4, 4, 2), 4, 2),
+        *(
+            ((1, (3,), 4, 256, 8, mode), 256, 8)
+            for mode in ("attention", "ffn", "ffn_precise")
+        ),
+    ],
     indirect=["peers"],
 )
 def test_glm_checkpoint_round_trip_with_shared_expert(
@@ -163,7 +179,10 @@ def test_glm_checkpoint_round_trip_with_shared_expert(
                 ids = rows.route_ids().flatten()
                 for slot in ids.unique().tolist():
                     selected = ids == slot
-                    out[selected] = expert_forward(rows.x[selected], local[slot])
+                    out[selected] = (
+                        expert_forward(rows.x[selected], local[slot]).float()
+                        * rows.topk_weights[selected]
+                    ).bfloat16()
 
             result = peer.run_experts(payload, expert)
             peer.send_ffn_output(result, payload.context)
@@ -177,7 +196,14 @@ def test_glm_checkpoint_round_trip_with_shared_expert(
         all_y = torch.stack([expert_forward(x, w) for w in experts], 1)
         scores = torch.zeros(4, expert_count).scatter_(1, ids, weights)
         parts = (all_y.float() * scores.unsqueeze(-1)).view(4, 2, expert_count // 2, 8)
-        expected = parts.sum(2).bfloat16().sum(1) + local
+        if peer.weighted:
+            parts = parts.bfloat16().float()
+        sums = parts.sum(2)
+        if peer.config.aggregation == "ffn_precise":
+            hi = sums.bfloat16().float()
+            expected = (hi + (sums - hi).bfloat16().float()).sum(1).bfloat16() + local
+        else:
+            expected = sums.bfloat16().sum(1) + local
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     parallel(execute, peers)

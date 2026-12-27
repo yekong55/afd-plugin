@@ -18,6 +18,7 @@ class StepMeshConfig(ConnectorExtraInfo):
     capacity_tokens_per_rank: int | None = None
     num_lanes: int = 1
     timeout_ms: int = 60000
+    aggregation: str = "attention"
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> StepMeshConfig:
@@ -25,11 +26,15 @@ class StepMeshConfig(ConnectorExtraInfo):
         unknown = options.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"unknown StepMesh options: {sorted(unknown)}")
+        aggregation = options.pop("aggregation", "attention")
+        if aggregation not in ("attention", "ffn", "ffn_precise"):
+            raise ValueError("aggregation must be attention, ffn or ffn_precise")
         return cls(
+            aggregation=aggregation,
             **{
                 k: coerce_extra_positive_int(v, field_name=k)
                 for k, v in options.items()
-            }
+            },
         )
 
     @classmethod
@@ -58,7 +63,10 @@ class StepMeshConfig(ConnectorExtraInfo):
         return cls.from_mapping(options)
 
     def to_mapping(self) -> dict[str, Any]:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        data = {k: v for k, v in asdict(self).items() if v is not None}
+        if self.aggregation == "attention":
+            del data["aggregation"]
+        return data
 
 
 @dataclass(frozen=True)

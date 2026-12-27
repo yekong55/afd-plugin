@@ -43,6 +43,7 @@ class ControlPlane(AFDControlPlane):
         top_k: int,
         capacity: int,
         experts: int,
+        aggregation: str = "attention",
     ) -> None:
         from torch.distributed import TCPStore
 
@@ -59,6 +60,7 @@ class ControlPlane(AFDControlPlane):
         self.store = store
         schema = json.dumps(
             [n, size, layers, width, top_k, capacity, self.num_lanes, experts]
+            + ([] if aggregation == "attention" else [aggregation])
         ).encode()
         keys = [f"schema/{i}" for i in range(size)]
         store.set(keys[index], schema)
