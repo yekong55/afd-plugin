@@ -2,6 +2,91 @@
 
 GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
+## A 端复用 vLLM 分段图和两端独立开关
+
+基线为 `feature/stepmesh-dbo-xbo` 的 `1b25f0a`。新分支
+`feature/stepmesh-attention-graph` 基于该提交，保留原有独立 FFN 服务和 ExpertGraph。
+
+### 启动
+
+在所有进程使用相同的环境配置。以下示例使用 GLM-5.3 四层配方，A 捕获解码计算，
+F 以 Eager 运行。
+
+```bash
+export AFD_ATTENTION_CUDA_GRAPH=1
+export AFD_FFN_CUDA_GRAPH=0
+export AFD_GRAPH_MAX_ROWS=128
+export AFD_STAGES=4
+export AFD_AGGREGATION=ffn
+# 先设置 MODEL_PATH、RDMA_IP、A_GPUS、F_GPUS，按原顺序启动两个调度器和 A/F。
+bash recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh attention --dry-run
+bash recipe/gpu/StepMeshAFDConnector/glm_5_3/serve.sh ffn --dry-run
+```
+
+| A 开关 | F 开关 | graph_roles | 实际行为 |
+| --- | --- | --- | --- |
+| 0 | 0 | 不传 | 两端 Eager |
+| 1 | 0 | attention | A 按 V2 描述符重放，F 每次直接执行专家 |
+| 0 | 1 | ffn | A Eager，F 按收到的有效行数决定能否重放 |
+| 1 | 1 | both | 保持原有策略，A 重放且 F 行数符合容量时 F 重放 |
+
+开关仅接受 0、1。未指定的开关继承旧配方的 AFD_GRAPH_MAX_ROWS 逻辑，
+未指定行数或行数为 0 时默认关闭，正数时默认开启。显式开图且未指定行数时取 128。
+任一端开启时需传正数作为共享配置，A 的捕获尺寸仍由 vLLM 决定。非配方部署在
+两端的 connector_extra_config 传相同的 graph_roles 和 graph_max_rows。
+开图端用 FULL_DECODE_ONLY，关闭端用 --enforce-eager。两端会校验角色与本地执行方式，
+并在建立通信前比对参数。切换组合需同时重新启动。仅开 F 时控制消息没有单独的
+Decode 标志，因此包括符合行数限制的 Prefill 在内，非预热非捕获步骤均可使用专家图。
+空请求不执行专家计算，超容量时走 Eager。
+
+### 复用范围
+
+V2 管理描述符、捕获流、内存池、DP 协调和回退。官方 afd-plugin 继续负责模型运行及
+控制元数据。StepMesh 使用 vLLM 0.34 的 BreakableCUDAGraphCapture.add_eager、
+_end_segment、num_eager_breaks 和 replay，删除本地分段列表和重放循环。
+保留以下兼容点。
+
+- FULL 路径直接创建 torch.cuda.CUDAGraph。仍仅在 capture_model 期间临时替换
+  cudagraph_utils 模块内的工厂视图，finally 恢复，不修改全局 torch.cuda。
+- 微批工作线程可以跨线程结束同一流上的捕获。按流查找当前图，用 relaxed 模式
+  开始片段，保留 PyTorch 检查参数，不激活 PIECEWISE 的线程局部装饰器。
+- 官方 add_eager 在捕获时调用一次函数。此时只登记边界，重放时才执行真实收发。
+  DeepEP 1.2.1 的动态路由和 StepMesh 通信仍在图外。
+
+升级 vLLM 时需核对 FULL 工厂、BreakableCUDAGraphCapture 私有接口与线程行为。
+没有修改 F 端图内核、输入填充或缓存键。
+
+### 211 六卡回归
+
+环境为 vLLM 0.34 V2、DeepEP 1.2.1、GLM-5.3 BF16 四层、2A4F、256 专家、
+Top8、F 端加权。工作目录为 211 上的
+`/data3/duqiqi/afd_plugin_with_stepmesh/afd-plugin/refactor-UqzMj6`。
+每轮启动前检查 nvidia-smi。连续批处理使用 tests/gpu/stepmesh_live.py，
+覆盖请求加入与退出、混合 Prefill/Decode、DP 不均衡、取消和恢复。
+下表记录 A 实际以目标微批数重放的步数和四个 F 进程合计的专家图调用次数。
+两个计数的单位不同，不能用来估算加速比。F 调用次数由部署副本加日志统计。
+
+| A/F 开关 | 单批 | DBO2 | XBO3 | XBO4 |
+| --- | --- | --- | --- | --- |
+| 0/0 | 0/0 | 0/0 | 0/0 | 0/0 |
+| 1/1 | 78/372 | 29/432 | 25/540 | 23/616 |
+| 1/0 | 未测 | 未测 | 未测 | 25/0 |
+| 0/1 | 未测 | 未测 | 0/399 | 未测 |
+
+10 组请求校验通过，两个调度器、客户端、A 和 F 的退出码均为 0。
+关图单批与关图 DBO2 在 MPClient 清理完成后，API 输出协程打印了 EngineDeadError。
+两个 DP 的 Executor 随后均报告 Worker 正常退出。该日志仅在停服时观察到，
+与 vLLM 0.34 在取消输出队列任务时投递 EngineDeadError 的行为一致，未屏蔽日志。
+
+另用仅 A 开图的 XBO4 对比旧版同布局关图基线，固定 Token 和解码前缀，
+每个 DP 批量依次为 12、4、8、16、1、7、12。批量 16 回退，末次 12 复用首次图。
+56 个张量共 480 个位置，每个位置 154880 个 logits 均逐元素相等。
+此结论只覆盖该组固定输入。复核命令在上述目录的 0.34 容器环境中执行。
+
+```bash
+python3 -m tests.gpu.stepmesh_graph_compare ../dyn-z1Npv1/e4 afix4 --dynamic
+```
+
 ## 211 连续批处理和 DP 负载不均衡
 
 211 路径 `/data3/duqiqi/afd_plugin_with_stepmesh/afd-plugin/live-08nPYd`。

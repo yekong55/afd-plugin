@@ -23,7 +23,7 @@ case "$stages" in
   1) ;;
   2) micro=(--enable-dbo) ;;
   3|4) micro=(--ubatch-size "$stages") ;;
-  *) echo 'AFD_STAGES must be 1 (Eager), 2 (DBO), 3 or 4 (XBO)' >&2; exit 2 ;;
+  *) echo 'AFD_STAGES must be 1 (single), 2 (DBO), 3 or 4 (XBO)' >&2; exit 2 ;;
 esac
 if ((stages > 1)); then
   max_seqs=16
@@ -46,10 +46,24 @@ case "$role" in
   attention|ffn)
     execution=(--enforce-eager)
     graph_option=""
-    if [[ ${AFD_GRAPH_MAX_ROWS:-0} != 0 ]]; then
-      [[ $AFD_GRAPH_MAX_ROWS =~ ^[1-9][0-9]{0,5}$ ]] || exit 2
+    default=0
+    if [[ ${AFD_GRAPH_MAX_ROWS:-0} != 0 ]]; then default=1; fi
+    a_graph=${AFD_ATTENTION_CUDA_GRAPH:-$default}
+    f_graph=${AFD_FFN_CUDA_GRAPH:-$default}
+    case "$a_graph:$f_graph" in
+      0:0) roles=none ;;
+      1:0) roles=attention ;;
+      0:1) roles=ffn ;;
+      1:1) roles=both ;;
+      *) echo 'Graph switches must be 0 or 1' >&2; exit 2 ;;
+    esac
+    if [[ $roles != none ]]; then
+      rows=${AFD_GRAPH_MAX_ROWS:-128}
+      [[ $rows =~ ^[1-9][0-9]{0,5}$ ]] || { echo 'Invalid graph row capacity' >&2; exit 2; }
       max_seqs=16
-      graph_option=',"graph_max_rows":'"$AFD_GRAPH_MAX_ROWS"
+      graph_option=$(printf ',"graph_max_rows":%d,"graph_roles":"%s"' "$rows" "$roles")
+    fi
+    if [[ $roles == both || $roles == "$role" ]]; then
       sizes=4,8,12
       if [[ $stages == 3 ]]; then sizes=3,6,9,12; fi
       execution=(--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":['"$sizes"']}')

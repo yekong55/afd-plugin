@@ -109,7 +109,7 @@ def _graph_logits(model, root):
 
         def replay(graph):
             original(graph)
-            replayed.append((id(graph), len(graph.ops) // 2, graph.calls))
+            replayed.append((id(graph), graph.num_boundaries, graph.calls))
 
         SegmentedGraph.replay = replay
 

@@ -375,7 +375,11 @@ class StepMeshAFDConnector(AFDRoutedExpertsConnector):
                     payload.context.metadata.stage_idx,
                 ):
                     limit = self.config.graph_max_rows
-                    if limit and self.control_plane.replaying and x.size(0) <= limit:
+                    if (
+                        limit
+                        and self.control_plane.use_expert_graph
+                        and x.size(0) <= limit
+                    ):
                         from .graphs import ExpertGraph
 
                         meta = payload.context.metadata

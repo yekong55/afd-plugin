@@ -23,7 +23,7 @@ def register():
 
     def traced_graph(self):
         replay(self)
-        events.append([id(self), len(self.ops) // 2])
+        events.append([id(self), self.num_boundaries])
 
     def traced_step(self, scheduler_output, *args, **kwargs):
         dummy = kwargs.get("dummy_run", args[1] if len(args) > 1 else False)

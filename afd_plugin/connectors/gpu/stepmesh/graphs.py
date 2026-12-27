@@ -18,57 +18,69 @@ def active_graph():
     return None
 
 
+def _new_capture(pool, options):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    class StreamCapture(BreakableCUDAGraphCapture):
+        def _begin_segment(self):
+            # vLLM 0.34's default capture is thread-bound. UBatchRunner
+            # can finish a segment on a different thread of the same stream.
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin(pool=self.pool, capture_error_mode="relaxed", **options)
+            self._current_graph = graph
+            self._capturing = True
+
+    return StreamCapture(pool=pool)
+
+
 class SegmentedGraph:
-    """vLLM owns the descriptor, capture stream, pool and input buffers."""
+    """Bridge the FULL manager's torch.cuda.graph protocol to vLLM segments."""
 
     def __init__(self):
-        self.ops = []
+        self.capture = None
         self.calls = 0
         self.complete = False
 
-    def _begin(self):
-        self.part = torch.cuda.CUDAGraph()
-        self.part.capture_begin(
-            pool=self.pool, capture_error_mode="relaxed", **self.options
-        )
+    @property
+    def num_boundaries(self):
+        return self.capture.num_eager_breaks
 
     def capture_begin(self, pool=None, capture_error_mode="global", **options):
         self.stream = torch.cuda.current_stream().cuda_stream
-        if self.stream in _active or self.ops:
+        if self.stream in _active or self.capture is not None:
             raise RuntimeError("nested or repeated StepMesh capture")
-        self.pool = pool
-        self.options = options
-        self._begin()
+        self.capture = _new_capture(pool, options)
+        # FULL already owns the forward context. Do not activate PIECEWISE
+        # eager decorators via the native thread-local context manager.
+        self.capture._begin_segment()
         _active[self.stream] = self
 
-    def _end(self):
-        part, self.part = self.part, None
-        part.capture_end()
-        self.ops.append(part.replay)
-
     def boundary(self, operation):
-        # Retain input/output tensors through the closure for graph lifetime.
-        # Capture never issues RPCs: the preceding kernels haven't run yet.
-        self._end()
-        self.ops.append(operation)
-        self._begin()
+        # Native add_eager invokes the callback once during capture. The
+        # captured router hasn't run yet, so post RPCs only on replay.
+        armed = False
+
+        def on_replay():
+            if armed:
+                operation()
+
+        self.capture.add_eager(on_replay)
+        armed = True
 
     def capture_end(self):
         try:
-            if self.part is not None:
-                self._end()
-                self.complete = True
+            self.capture._end_segment()
+            self.complete = True
         finally:
             del _active[self.stream]
 
     def replay(self):
         if not self.complete:
             raise RuntimeError("incomplete StepMesh capture")
-        for operation in self.ops:
-            operation()
+        self.capture.replay()
         self.calls += 1
         if self.calls == 1:
-            logger.info("StepMesh A graph replay boundaries=%d", len(self.ops) // 2)
+            logger.info("StepMesh A graph replay boundaries=%d", self.num_boundaries)
 
 
 class _View:

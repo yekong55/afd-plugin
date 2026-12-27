@@ -254,6 +254,12 @@ def validate_gpu_model_runner_v2_config(
         )
         if not vllm_config.model_config.enforce_eager and not options.graph_max_rows:
             raise RuntimeError("StepMesh requires enforce_eager=True")
+        if options.graph_roles is not None:
+            enabled = options.graph_roles in (expected_role, "both")
+            if enabled == vllm_config.model_config.enforce_eager:
+                raise RuntimeError(
+                    "StepMesh graph_roles disagrees with local execution mode"
+                )
     if afd_config.connector in ROUTED_EXPERTS_CONNECTORS:
         if expected_role == "ffn" and parallel.tensor_parallel_size != 1:
             raise RuntimeError(

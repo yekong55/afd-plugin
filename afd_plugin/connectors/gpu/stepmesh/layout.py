@@ -17,6 +17,7 @@ from afd_plugin.connectors.base import ConnectorExtraInfo
 class StepMeshConfig(ConnectorExtraInfo):
     capacity_tokens_per_rank: int | None = None
     graph_max_rows: int | None = None
+    graph_roles: str | None = None
     num_lanes: int = 1
     timeout_ms: int = 60000
     aggregation: str = "attention"
@@ -30,7 +31,14 @@ class StepMeshConfig(ConnectorExtraInfo):
         aggregation = options.pop("aggregation", "attention")
         if aggregation not in ("attention", "ffn", "ffn_precise"):
             raise ValueError("aggregation must be attention, ffn or ffn_precise")
+        roles = options.pop("graph_roles", None)
+        if roles is not None:
+            if roles not in ("attention", "ffn", "both"):
+                raise ValueError("graph_roles must be attention, ffn or both")
+            if "graph_max_rows" not in options:
+                raise ValueError("graph_roles requires graph_max_rows")
         return cls(
+            graph_roles=roles,
             aggregation=aggregation,
             **{
                 k: coerce_extra_positive_int(v, field_name=k)
