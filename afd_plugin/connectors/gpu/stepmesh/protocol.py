@@ -118,14 +118,17 @@ class Slot:
         else:
             if weights is None:
                 raise ValueError("missing StepMesh weights")
-            for dst, src in zip(trailer.split(tag.sizes), weights, strict=True):
+            for count, src in zip(tag.sizes, weights, strict=True):
                 if (
-                    src.shape != dst.shape
-                    or src.dtype != dst.dtype
-                    or src.device != dst.device
+                    src.shape != (count,)
+                    or src.dtype != trailer.dtype
+                    or src.device != trailer.device
                 ):
                     raise ValueError("invalid StepMesh weights")
-                dst.copy_(src)
+            # One contiguous FP32 trailer per peer. Write into the registered
+            # slot directly, preserving expert order and zero-length groups.
+            if tag.rows:
+                torch.cat(weights, out=trailer)
         return request
 
     def unpack_request(self, frame: torch.Tensor, sequence: int, layer: int):

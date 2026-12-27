@@ -42,6 +42,45 @@ def test_trailer(sizes):
         slot.unpack_request(rx[:-1], 0, 3)
 
 
+def test_batch_trailer_order_and_slot_reuse(monkeypatch):
+    from afd_plugin.connectors.gpu.stepmesh.protocol import Slot
+
+    slot = Slot(64, 8, torch.device("cpu"), 0, 0, 256, 64, weighted=True)
+    original = torch.cat
+    calls = []
+
+    def cat(parts, *, out):
+        calls.append(out.data_ptr())
+        return original(parts, out=out)
+
+    monkeypatch.setattr(torch, "cat", cat)
+    for seq, sizes in enumerate(((1,) * 64, (0, 2) * 32, (0,) * 63 + (3,), (0,) * 64)):
+        n = sum(sizes)
+        src = torch.arange(n * 2, dtype=torch.float32)[::2] + seq
+        tag = slot.tag(seq, 3, n, sizes)
+        frame = slot.pack_request(
+            tag, torch.zeros(n, 8, dtype=torch.bfloat16), list(src.split(sizes))
+        )
+        assert frame.data_ptr() == slot.tx.data_ptr()
+        assert torch.equal(frame[slot.size(n) :].view(torch.float32), src)
+        if n:
+            assert calls == [slot.tx.data_ptr() + slot.size(n)]
+            calls.clear()
+        else:
+            assert not calls
+
+
+def test_trailer_rejects_repartitioned_weights():
+    from afd_plugin.connectors.gpu.stepmesh.protocol import Slot
+
+    slot = Slot(3, 8, torch.device("cpu"), 0, 0, 2, 2, weighted=True)
+    tag = slot.tag(0, 3, 3, (1, 2))
+    with pytest.raises(ValueError, match="weights"):
+        slot.pack_request(
+            tag, torch.zeros(3, 8, dtype=torch.bfloat16), [torch.ones(2), torch.ones(1)]
+        )
+
+
 def test_preserve_low_bits_across_owners():
     from afd_plugin.connectors.gpu.stepmesh.deepep_comm import Dispatch
     from tests.unit.fakes.stepmesh import Buffer, EPGroup, parallel
