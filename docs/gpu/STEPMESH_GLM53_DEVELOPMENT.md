@@ -2,6 +2,162 @@
 
 GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
+## 211 连续批处理和 DP 负载不均衡
+
+211 路径 `/data3/duqiqi/afd_plugin_with_stepmesh/afd-plugin/live-08nPYd`。
+使用 vLLM 0.34、GLM-5.3 BF16 四层、2A4F、F 端加权和原生显存缓冲区。
+没有替换 Scheduler 或限制请求入队。测试插件只观察 execute_model 与真实图重放。
+单侧空闲时保留 dummy forward，排除零 Token 的调度清理和 V2 的 _warmup_N_ 请求。
+每轮 nvidia-smi 检查记录在 matrix.log 和 extra.log。
+
+在隔离目录中为每次服务运行创建一个全新的空目录，设置 A 端 AFD_LIVE_TRACE
+为该目录的绝对路径，使用 glmfixed 插件入口，勿开启 GLM_FIXED_TRACE。
+211 的独立副本使用 glmlive 直接指向同一观察器。AFD_STAGES 取 1/2/3/4，
+AFD_GRAPH_MAX_ROWS 分别取 0 或 128。两个进程组使用同一组配置。服务启动后运行
+
+```bash
+python -m tests.gpu.stepmesh_live "$AFD_LIVE_TRACE" --graph
+# 服务正常停止后，若测试目录有 ffn.log 还会检查四个 F 的停止状态和计数。
+python -m tests.gpu.stepmesh_live_check "$AFD_LIVE_TRACE" --stages "$AFD_STAGES" --graph
+```
+
+非图模式两条命令均去掉 --graph。客户端固定本机 29401 端口，校验请求数、
+提示长度、输出长度、结束原因和断流后的重复请求。检查器要求观察到在途新增、
+提前结束、混合 prefill/decode、双向空闲、双侧非空且负载不同、DP 状态一致。
+图模式还要求实际命中目标微批图并回退，每个 MoE 层每微批两个收发边界。
+FFN 的 completed_batches 包含预热和双侧 dummy 步，不能与业务步数直接比较。
+
+| 目录 | 业务步 | 目标阶段步 | 图重放步 | 目标阶段图重放 | 双侧非空且不等的目标阶段图重放 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| e1 | 67 | 67 | 0 | 0 | 0 |
+| e2 | 67 | 18 | 0 | 0 | 0 |
+| e3 | 67 | 9 | 0 | 0 | 0 |
+| e4 | 67 | 7 | 0 | 0 | 0 |
+| g1 | 67 | 67 | 52 | 52 | 17 |
+| g2 | 67 | 25 | 41 | 8 | 8 |
+| gp3 | 97 | 41 | 68 | 24 | 11 |
+| gp4 | 97 | 38 | 71 | 24 | 12 |
+
+e1 至 e4 是关图运行。g1、g2 是首轮，g3、g4 首轮在 8 对 6 时使用多微批
+Eager，单阶段才命中图，不能算完成多微批图验证。gp3 和 gp4 增加 12 对 11 和
+12 对 12 请求，分别命中 11+13 和 12+12 步多微批图。仓库客户端对全部图配置
+保留这两组追加流量。全部验收轮次中断开的请求仅调度 3 步，四个 F 的步数与
+阶段分布一致，五个进程组均以 0 退出。详见 verified.txt 和各轮 *.summary.json。
+
+相对 e1 的 29 条共同完成请求（排除主动断流和追加波次），e2/e3/e4 分别有
+5/2/2 条生成序列不同，g1/g2/gp3/gp4 分别为 0/3/2/2。请求异步进入，微批布局
+和后续解码前缀不固定，未对这些分叉做逐层归因。此处验收调度、传输与恢复，
+不承诺不同调度之间自由生成逐 Token 相同。生产调度和通信算法未修改。
+
+## 211 四层模型整批、微批与 AFD 对照
+
+原始目录 `/data3/duqiqi/afd_plugin_with_stepmesh/afd-plugin/align-GPe43B`。
+在该目录执行 `python3 -m tests.gpu.stepmesh_three_way . > report.jsonl`，
+或查看已保存的 `all.jsonl`。每条记录包含模式、解码步、DP、微批、各检查点的
+[最大逐行相对 L2、最大绝对误差、不同元素数] 和选词变化。0 为预填充。
+所有组使用同一份 BF16 四层权重、Eager、禁用前缀缓存，12 条提示在两个 DP 重复，
+强制三个解码前缀，先保存原始 logits。逐步检查 Token、位置和微批行数。
+
+| 对照 | 目录 | 三种调度各自的最大 Logits 相对 L2 | Top-1 分叉 |
+| --- | --- | ---: | ---: |
+| 原生 EP2 整批 vs 原生 EP2 微批 | b1 vs b2/d3/d4 | 0.46145% | 4/96 |
+| 原生 EP2 微批 vs AFD 微批 | b2/d3/d4 vs a2/a3/a4 | 0 | 0/96 |
+| 单卡整批 vs AFD 微批 | n1 vs a2/a3/a4 | 0.45513% | 4/96 |
+
+原生侧使用 vLLM 0.34 自带 MoE、DeepEP HT 和 TritonExperts。单卡传 DBO 参数仍
+执行整批。DP2 禁用 EP 的本机组合在 dispatch 抛出 NotImplementedError。启用 EP 后
+原生微批预热遇到 DSA 元数据断言。仅在测试进程中用 GLM_NATIVE_UBATCHES=2/3/4
+对齐索引缓冲区与 SM 预算。XBO 还扩展工作区、DeepEP HT 句柄和共享专家输出及事件槽。
+详见 tests/gpu/stepmesh_native_ubatch.py。原生微批数据含这些调整，不能据此宣称未修改
+的上游能直接运行。原生不加载 StepMesh。AFD 采用 F 端加权。实际启动脚本与环境
+留在上述目录的 dp.sh、c3.sh、c4.sh、role.sh 和各自 driver 中。
+
+预填充整批完全相同。解码首差出现在 L0 Attention。用 GLM_PROBE_PROJ=1 的 proj1
+重跑原生整批，前两个投影分块与原值相同，单独切分 o_proj 输入为 6/4/3 行即精确
+复现微批 L0 Attention 输出。L0 到 L3 Attention 最大相对 L2 依次为 0.03381%、
+0.27476%、0.58937%、0.55930%。Top-8 集合未变。不同层误差不可相加。
+各模式在第 2 解码步的行 6、8（从零起）发生选词变化，两张 A 重复。匹配微批布局时，
+四层所有采集点、路由、聚合及 logits 一致，StepMesh 收发及 DeepEP Combine 重算通过。
+
+独立单卡控制 keep1 使用 tests/gpu/keep_client.py 和 keep.py（保存在 211）。
+轮换提示顺序，整批预填充后其余请求结束，只留首 6/4/3 行继续。检查对应行预填充
+及 logits 完全一致后比较。单卡微批与 AFD 的加权专家行相同，单次 FP32 求和转 BF16
+精确复现单卡 routed，先分区再合并精确复现 AFD。两者 routed 最大误差约 0.3037%，
+第 2 解码步行 9 有分叉。单卡结果重复用于两个 DP，不增加独立样本数。
+以上仅限固定前缀的四层对照，不构成全模型、自由生成或业务验收。
+
+## 211 动态批次 CUDA Graph 回归
+
+211 实测目录为 `/data3/duqiqi/afd_plugin_with_stepmesh/afd-plugin/dyn-z1Npv1`。
+`e4` 是 eager 基线，`trace4` 是含逐步重放记录的图模式，`strict.log` 为比较结果。
+四层 GLM-5.3 BF16、2A4F、XBO4、原生 CUDA 显存缓冲区，未使用锁页替换夹具。
+两张 A 卡均在 16 条请求时退出图重放，1 条使用单阶段图，7 条复用 8 条的图，
+最后 12 条复用首批图。480 个位置的完整 logits 最大绝对误差为 0，
+Top-1 为 480/480。两轮全部进程退出码为 0。
+
+在同一个 vLLM 服务进程中改变连续批次的请求数。每个 DP 依次处理
+12、4、8、16、1、7、12 条请求，首尾两个批次的 Token 不同。每个请求保留
+一次预填充和三次强制解码。批次间等待上批完成，尚未模拟解码中的请求插入。
+
+配方按微批数选择捕获尺寸，XBO3 使用 3、6、9、12，其他配置使用 4、8、12。
+16 超出捕获范围。测试使用独立的 glmfixed 插件，A 端设置
+`VLLM_PLUGINS=afd,glmfixed`，双端使用 `GLM_GRAPH_TRACE=1`、
+`AFD_AGGREGATION=ffn` 和 `AFD_STAGES=4`。为每次运行新建空目录，
+将 `GLM_FIXED_TRACE` 设为它的绝对路径。独立 F 服务无需加载 glmfixed。
+分别以 `AFD_GRAPH_MAX_ROWS=0` 和 `128` 启动，保持服务其他参数一致。
+
+```bash
+# 每次服务启动后执行，传入该轮 GLM_FIXED_TRACE
+python -m tests.gpu.stepmesh_serve_client "$GLM_FIXED_TRACE" --dynamic
+# 在两轮服务都完成后执行
+python -m tests.gpu.stepmesh_graph_compare "$EAGER_DIR" "$GRAPH_DIR" --dynamic
+```
+
+每个 batch-N 目录保存两张 A 卡的四步 logits 和重放事件。事件为图对象 ID、
+收发边界数和累计重放次数。只在同一进程内比较 ID。比较器检查回退、恢复和
+完整 logits，使用零容差。复查时先看对应的 batch-N 与解码步，再看 A/F 日志。
+
+## StepMesh 分段 CUDA Graph（vLLM 0.34）
+
+在四层 BF16 配方两端设置 `AFD_GRAPH_MAX_ROWS=128`、`AFD_AGGREGATION=ffn`，
+`AFD_STAGES=1/2/3/4` 分别选择单阶段、DBO2、XBO3、XBO4。未设置行数或取 0
+保留 eager。两端必须使用相同的容量和调度设置。配方指定
+`FULL_DECODE_ONLY` 和多种捕获尺寸，实际是否命中由 V2 调度器决定。
+
+- A 端在原生 capture 生命周期内拆图。每次 send/recv 都结束一段，保留输入和
+  输出引用。捕获本身不发送控制消息或请求。重放依次执行计算段与实时通信，
+  所以 DeepEP 1.2.1 能处理新路由，StepMesh 每次都推进请求序号。
+- F 端的独立服务保留控制循环，每层每个 lane 在首次命中解码时预热并捕获专家计算。
+  每次更新输入、权重和分组结束位置，补齐行归入最后一个专家，返回时裁去。
+  单专家使用本地 ID 0。空请求跳过计算，超过图容量的请求走 eager。
+  图数量受层数和 lane 数限制，首次命中有额外延迟，完整模型需要另测显存。
+- 该模式只覆盖解码计算。预填充、动态 dispatch/combine、StepMesh 收发均在图外。
+  V2 捕获工厂依赖 0.34 的模块接口，升级版本需重新验证。
+
+### 固定批次回归
+
+使用同布局的 eager 记录为基线。按原有的 `glmfixed` 测试插件和
+`tests.gpu.stepmesh_serve_client` 启动方式，在捕获组设置 `GLM_GRAPH_TRACE=1`，
+每次使用独立的 `GLM_FIXED_TRACE` 目录。禁用前缀缓存。不要挂载逐层 CPU 钩子。
+保留同样的 12 条请求/DP 和三个强制解码 Token，在图外采集全量 logits。
+
+```bash
+python -m tests.gpu.stepmesh_graph_compare "$EAGER_DIR" "$GRAPH_DIR"
+```
+
+同时打开 `afd_plugin.connectors.gpu.stepmesh.graphs` 的 INFO 日志，检查
+`StepMesh A graph replay` 的 boundaries 与微批数匹配（每个 MoE 层每微批两个），
+以及 `StepMesh F graph replay`。仅对比输出无法排除全程 eager。
+
+219 使用六张 H20、映射锁页内存、DeepEP 1.2.1 和 vLLM 0.34。记录根目录
+`/data3/duqiqi/afd_plugin_with_stepmesh/afd-plugin`，以
+`packing-DhCV7o/after_N` 对照 `graph-ArCtwr/hN`，N 依次取 1、2、3、4。
+四种配置各比较 24 条请求 × 4 步 × 154880 词表，最大绝对误差均为 0，
+Top-1 各 96/96。观察到 A 端对应 2、4、6、8 个边界，F 端分别记录
+4、8、12、16 次首次重放。所有服务进程正常退出。前 3 组由临时脚本保存裸张量，
+第 4 组使用仓库的字典格式，比较器兼容两者。锁页映射由 219 测试夹具
+`bench219.py` 注入。此结果限于四层模型和固定请求，未测试 GDR、整模型及长稳负载。
+
 ## 219 权重批量打包（2026-12-27）
 
 [手动调试指南](STEPMESH_TOKEN_DEBUG.md)介绍了如何离线查看 DeepEP 的来源行、F 端
