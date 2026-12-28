@@ -4,6 +4,8 @@ GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager
 
 ## 迁移前功能基线
 
+下一阶段见 [DeepEP Low Latency 迁移方案](STEPMESH_LL_MIGRATION.md)，其中的 LL 功能仍待实现。
+
 插件代码基线为 `3f11889`，StepMesh 通信库基线为 `1ab9b7c`。
 以下记录两条路径各自的验证结果。插件仍调用普通 push_pull 和 wait，
 StepMesh 的 GraphProxy 已独立验证，尚未用于四层模型的服务回归。
