@@ -2,6 +2,39 @@
 
 GLM-5.3 四层 BF16 模型已在六张 H20 上完成独立 FFN Service 的 Eager 逐层对照、协调停机和同端口重启。
 
+## 迁移前功能基线
+
+插件代码基线为 `3f11889`，StepMesh 通信库基线为 `1ab9b7c`。
+以下记录两条路径各自的验证结果。插件仍调用普通 push_pull 和 wait，
+StepMesh 的 GraphProxy 已独立验证，尚未用于四层模型的服务回归。
+
+| 仓库与提交 | 已实现功能 | 验证入口 |
+| --- | --- | --- |
+| afd-plugin `c7b6999` | StepMeshAFDConnector、DeepEP 1.2.1 Normal、独立 FFN Service、GLM-5.3 真实专家加载、单 F 单专家及多专家、服务退出和重启 | [启动指南](STEPMESH_CONNECTOR_USER_GUIDE.md) |
+| afd-plugin `764505d` → `1b25f0a` | DBO2、XBO3/4、A/F 加权、FP32 权重批量打包、EP2 高精度对照、分段图、连续批处理与 DP 不均衡验证 | [Token 调试](STEPMESH_TOKEN_DEBUG.md)、[三路对照](../../tests/gpu/stepmesh_three_way.py) |
+| afd-plugin `3f11889` | A 端复用 vLLM 0.34 分段捕获与重放，A/F 图开关独立，F 端保留原专家图 | [连续批处理](../../tests/gpu/stepmesh_live.py)、[固定输入比对](../../tests/gpu/stepmesh_graph_compare.py) |
+| StepMesh `1c5a801` | 定向 CUDA RDMA、回传、接收区注册及服务退出 | StepMesh 仓库的 `docs/directed_cuda.md` |
+| StepMesh `d2b5b8b` → `1ab9b7c` | GPU Doorbell、单个 CPU Proxy 轮询多个 F 和 Stage、按有效行数批量发送、按 Stage 等待与复用 | StepMesh 仓库的 `docs/graph_proxy_cuda.md` 和 `docs/graph_proxy_stages.md` |
+
+### 回归范围
+
+- 插件端到端使用 GLM-5.3 BF16 前四层（3 Dense + 1 MoE），2A4F，每个 A 代理
+  128 个逻辑专家，每个 F 持有 64 个专家，覆盖 256 专家及 Top8。
+  10 组连续批处理校验通过。仅 A 开图的 XBO4 与同布局关图基线在固定输入下
+  480 个位置的完整 logits 相等。其余组合的验证范围和停服日志见下节。
+- 通信库独立验证覆盖 1A2F 和 1A4F 各 2、3、4 Stage，六组共 96 次图重放，
+  另有三组单通道与 Eager 回归。测试由 F 执行加法，主动延迟回包来检查
+  Stage 能否独立推进。该测试未运行 vLLM 调度和真实专家。
+
+### 迁移时仍需完成
+
+1. 保留现有 Normal 路径作为对照，验证 DeepEP Low Latency 的专家布局、
+   TopK 加权和跨 Stage 的缓冲区与 Handle 生命周期。
+2. 在插件中对接 GraphProxy，分别处理单 F 单专家与单 F 多专家布局。
+   验证零行、容量回退、DP 不均衡和服务退出时双方的收发顺序。
+3. 在真实模型上验证图内通信、逐层数值和完整 logits。独立核对 vLLM 0.32
+   的插件接入点。现有结果不覆盖完整模型、跨机部署或生产规模的性能。
+
 ## A 端复用 vLLM 分段图和两端独立开关
 
 基线为 `feature/stepmesh-dbo-xbo` 的 `1b25f0a`。新分支
