@@ -16,8 +16,11 @@ from afd_plugin.connectors.base import ConnectorExtraInfo
 @dataclass(frozen=True)
 class StepMeshConfig(ConnectorExtraInfo):
     capacity_tokens_per_rank: int | None = None
+    graph_max_rows: int | None = None
+    graph_roles: str | None = None
     num_lanes: int = 1
     timeout_ms: int = 60000
+    aggregation: str = "attention"
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> StepMeshConfig:
@@ -25,11 +28,22 @@ class StepMeshConfig(ConnectorExtraInfo):
         unknown = options.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"unknown StepMesh options: {sorted(unknown)}")
+        aggregation = options.pop("aggregation", "attention")
+        if aggregation not in ("attention", "ffn", "ffn_precise"):
+            raise ValueError("aggregation must be attention, ffn or ffn_precise")
+        roles = options.pop("graph_roles", None)
+        if roles is not None:
+            if roles not in ("attention", "ffn", "both"):
+                raise ValueError("graph_roles must be attention, ffn or both")
+            if "graph_max_rows" not in options:
+                raise ValueError("graph_roles requires graph_max_rows")
         return cls(
+            graph_roles=roles,
+            aggregation=aggregation,
             **{
                 k: coerce_extra_positive_int(v, field_name=k)
                 for k, v in options.items()
-            }
+            },
         )
 
     @classmethod
@@ -58,7 +72,10 @@ class StepMeshConfig(ConnectorExtraInfo):
         return cls.from_mapping(options)
 
     def to_mapping(self) -> dict[str, Any]:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        data = {k: v for k, v in asdict(self).items() if v is not None}
+        if self.aggregation == "attention":
+            del data["aggregation"]
+        return data
 
 
 @dataclass(frozen=True)

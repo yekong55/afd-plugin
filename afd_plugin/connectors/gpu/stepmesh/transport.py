@@ -17,6 +17,7 @@ from .protocol import WARMUP, Slot, Tag
 class Request:
     tag: Tag
     handler: int
+    weights: torch.Tensor | None = None
 
 
 class Lane:
@@ -32,6 +33,7 @@ class Lane:
         device: torch.device,
         timeout_ms: int,
         per_expert_limit: int,
+        weighted: bool = False,
     ):
         self.mesh = mesh
         self.timeout_ms = timeout_ms
@@ -53,6 +55,7 @@ class Lane:
                 layout.experts,
                 self.per_ffn,
                 per_expert_limit,
+                weighted,
             )
             for server in servers
         ]
@@ -69,7 +72,12 @@ class Lane:
             self.submit(WARMUP, [])
             self.collect()
 
-    def submit(self, layer: int, parts: list[torch.Tensor]) -> None:
+    def submit(
+        self,
+        layer: int,
+        parts: list[torch.Tensor],
+        weights: list[torch.Tensor] | None = None,
+    ) -> None:
         if self.is_ffn or self.pending:
             raise RuntimeError("cannot submit to a busy or FFN lane")
         warmup = self.sequence == WARMUP
@@ -88,8 +96,13 @@ class Lane:
                 self.sequence, layer, sum(sizes), sizes if self.per_ffn > 1 else ()
             )
             payload = None if warmup else (group if tag.counts else group[0])
+            coeff = None if weights is None else weights[start : start + self.per_ffn]
             frames.append(
-                (tag, slot.pack(tag, payload), slot.rx[: slot.size(tag.rows)])
+                (
+                    tag,
+                    slot.pack_request(tag, payload, coeff),
+                    slot.rx[: slot.size(tag.rows)],
+                )
             )
         for peer, (tag, tx, rx) in enumerate(frames):
             slot = self.slots[peer]
@@ -130,8 +143,8 @@ class Lane:
         [(handler, [frame], [key])] = self.mesh.get_batch()
         if key != slot.push_key:
             raise ValueError(f"unexpected StepMesh push key {key}")
-        tag, x = slot.unpack(frame, self.sequence, layer)
-        req = Request(tag, handler)
+        tag, x, weights = slot.unpack_request(frame, self.sequence, layer)
+        req = Request(tag, handler, weights)
         self.pending.append(req)
         return req, x
 

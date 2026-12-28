@@ -608,6 +608,8 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
                     "AFD ModelRunnerV2 CUDA Graph expected only FULL capture "
                     "descriptors",
                 )
+        from afd_plugin.connectors.gpu.stepmesh.graphs import capture_factory
+
         event_tracker = _AFDCaptureEventTracker(capture_descs)
         previous_metadata = self._afd_pending_metadata
         previous_suppress_send = self._afd_suppress_metadata_send
@@ -617,6 +619,7 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
 
         try:
             with (
+                capture_factory(v2_cudagraph_utils, getattr(self, "afd_config", None)),
                 _use_afd_capture_input_preparation(self, event_tracker),
                 _use_afd_ubatch_preparation(self, event_tracker),
             ):

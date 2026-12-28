@@ -120,6 +120,14 @@ class FFNService:
                 int(self._status["completed_batches"]) + count
             )
 
+    def record_stage_count(self, stages: int) -> None:
+        """Count finished steps by actual microbatch count, including fallback."""
+        if stages < 1:
+            raise ValueError("stage count must be positive")
+        key = f"completed_steps_{stages}_stages"
+        with self._lock:
+            self._status[key] = int(self._status.get(key, 0)) + 1
+
     def request_stop(self) -> None:
         # Request a host-loop stop. Backend completion, not this event, must
         # establish device quiescence before resources can be released.

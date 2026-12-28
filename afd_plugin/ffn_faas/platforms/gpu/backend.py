@@ -234,11 +234,21 @@ class DeepEPM2NFFNBackend(_GPUFFNBackend):
 class StepMeshFFNBackend(_GPUFFNBackend):
     """Only the A ranks dispatch with DeepEP. F serves directed StepMesh frames."""
 
+    def prepare(self, service: FFNService) -> None:
+        super().prepare(service)
+        self._service = service
+
     def execute_step(self) -> bool:
         try:
-            return super().execute_step()
+            completed = super().execute_step()
         except StepMeshEndOfStreamError:
             return False
+        if completed:
+            assert self.runner is not None
+            connector = self.runner.routed_connector
+            assert isinstance(connector, StepMeshAFDConnector)
+            self._service.record_stage_count(connector.control_plane.active_stages)
+        return completed
 
     def validate_connector(self, connector: AFDRoutedExpertsConnector) -> None:
         if not isinstance(connector, StepMeshAFDConnector) or not connector.is_ffn:

@@ -128,7 +128,11 @@ class _GPUAdapter:
                 "GPU standalone FFN requires --tensor-parallel-size 1 and "
                 "--enable-expert-parallel"
             )
-        if self.connector == STEPMESH_CONNECTOR and not args.enforce_eager:
+        if (
+            self.connector == STEPMESH_CONNECTOR
+            and not args.enforce_eager
+            and not afd.connector_extra_config.get("graph_max_rows")
+        ):
             raise ValueError("gpu-stepmesh requires --enforce-eager")
         model = resolve_model(args.model)
         args.model = model

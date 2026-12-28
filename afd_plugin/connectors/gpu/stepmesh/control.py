@@ -35,6 +35,14 @@ class ControlPlane(AFDControlPlane):
         self.closed = Event()
         self.step = 0
         self._service = False
+        self.graph_rows = (getattr(afd, "connector_extra_config", None) or {}).get(
+            "graph_max_rows"
+        )
+        self.graph_roles = (getattr(afd, "connector_extra_config", None) or {}).get(
+            "graph_roles"
+        )
+        self.replaying = False
+        self.use_expert_graph = False
 
     def connect(
         self,
@@ -43,6 +51,7 @@ class ControlPlane(AFDControlPlane):
         top_k: int,
         capacity: int,
         experts: int,
+        aggregation: str = "attention",
     ) -> None:
         from torch.distributed import TCPStore
 
@@ -59,6 +68,9 @@ class ControlPlane(AFDControlPlane):
         self.store = store
         schema = json.dumps(
             [n, size, layers, width, top_k, capacity, self.num_lanes, experts]
+            + ([] if aggregation == "attention" else [aggregation])
+            + ([self.graph_rows] if self.graph_rows else [])
+            + ([self.graph_roles] if self.graph_roles else [])
         ).encode()
         keys = [f"schema/{i}" for i in range(size)]
         store.set(keys[index], schema)
@@ -69,7 +81,15 @@ class ControlPlane(AFDControlPlane):
             )
 
     def update_state_from_dp_metadata(self, payload: AFDControlPayload) -> None:
-        if payload.is_graph_capturing or payload.is_graph_replaying:
+        self.replaying = payload.is_graph_replaying
+        # An eager A never sets the replay flag. In F-only mode the row
+        # capacity, not the graph selected on A, controls expert eligibility.
+        self.use_expert_graph = (
+            not payload.is_warmup and not payload.is_graph_capturing
+            if self.graph_roles == "ffn"
+            else self.graph_roles != "attention" and self.replaying
+        )
+        if not self.graph_rows and (payload.is_graph_capturing or self.replaying):
             raise ValueError("StepMesh requires eager execution")
         stages = sorted(payload.dp_metadata_list)
         if (
@@ -94,7 +114,7 @@ class ControlPlane(AFDControlPlane):
         from afd_plugin.connectors.metadata import encode_control_payload
 
         self.update_state_from_dp_metadata(payload)
-        if self.afd.is_ffn_server or self.rank != 0:
+        if payload.is_graph_capturing or self.afd.is_ffn_server or self.rank != 0:
             return
         store = self._require_store()
         data = encode_control_payload(payload)
